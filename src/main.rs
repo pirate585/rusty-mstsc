@@ -1150,7 +1150,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_UPDATE_FAIL => { set_status(h, "Update failed (download or checksum)"); LRESULT(0) }
         WM_SESS_CLOSE => { disconnect(h); set_status(h, "Idle"); LRESULT(0) }
         WM_CTLCOLORSTATIC => match hdr_color(w, l) { Some(r) => r, None => DefWindowProcW(h, m, w, l) },
-
+        WM_NOTIFY => {
+            // The tab control sends this when the user clicks a different tab
+            let nm = &*(l.0 as *const NMHDR);
+            if nm.idFrom == ID_TAB as usize && nm.code == TCN_SELCHANGE as u32 {
+                let n = SendMessageW(ctl(h, ID_TAB), TCM_GETCURSEL, None, None).0;
+                show_page(h, n.max(0) as usize);
+            }
+            LRESULT(0)
+        }
         WM_HSCROLL => { update_size_lbl(h); LRESULT(0) }
         WM_COMMAND => {
             let (id, note) = ((w.0 & 0xffff) as isize, ((w.0 >> 16) & 0xffff) as u32);
@@ -1202,8 +1210,27 @@ fn main() -> Result<()> {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let mut rc = RECT { left: 0, top: 0, right: 408, bottom: 522 };
         let _ = AdjustWindowRect(&mut rc, style, false);
+        // Ask Windows for the usable screen area (excludes the taskbar)
+        let mut work = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0,
+            Some(&mut work as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err()
+        {
+            // Fallback: if that fails, use the whole primary screen
+            work = RECT {
+                left: 0, top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            };
+        }
+
+        // Window size, then the position that centers it in the work area
+        let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
+        let x = work.left + (work.right - work.left - ww) / 2;
+        let y = work.top + (work.bottom - work.top - wh) / 2;
+
         let main_hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RustyMstsc"), w!("rusty-mstsc"),
-            style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+            style | WS_VISIBLE, x, y, ww, wh,
             None, None, Some(hi.into()), None)?;
         // cleanup previous exe after update, then background update check
         if let Ok(cur) = std::env::current_exe() { let _ = std::fs::remove_file(format!("{}.old", cur.display())); }
