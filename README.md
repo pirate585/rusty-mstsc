@@ -74,4 +74,4 @@ Issues and pull requests are welcome. Please keep changes focused, and test conn
 
 ## License
 
-<!-- Add the project's license here. -->
+GNU AFFERO GENERAL PUBLIC LICENSE
