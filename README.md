@@ -1,6 +1,6 @@
 # rusty-mstsc
 
-A lightweight Windows Remote Desktop client written in Rust. It wraps Microsoft's built-in RDP ActiveX control (`mstscax`), so it connects with the same protocol and features as the standard Remote Desktop Connection (`mstsc.exe`), in a single small executable with no installer.
+A lightweight Windows Remote Desktop client written in Rust with additional GUI support for Gateway Access Token authentication. It wraps Microsoft's built-in RDP ActiveX control (`mstscax`), so it connects with the same protocol and features as the standard Remote Desktop Connection (`mstsc.exe`), in a single small executable with no installer.
 
 rusty-mstsc is an independent project and is not affiliated with or endorsed by Microsoft.
 
