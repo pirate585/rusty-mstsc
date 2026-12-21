@@ -1,3 +1,7 @@
 target/
 *.exe
 *.old
+# FreeRDP source and build output from build-app.sh
+macos/build/
+macos/target/
+macos/dist/
