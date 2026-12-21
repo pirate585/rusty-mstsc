@@ -128,7 +128,7 @@ The first build compiles FreeRDP and takes a while; later builds are faster. The
 ### Differences from the Windows version
 
 - **Full screen:** the remote desktop fills the window and adjusts its resolution to match.
-- **Passwords:** all saved passwords (for RDP hosts and the RD Gateway) are stored in one macOS Keychain item named `rusty-mstsc`, so you are asked for Keychain access once, not once per host. Older per-host items are moved into this item on first launch and then deleted.
+- **Passwords:** all saved passwords (for RDP hosts and the RD Gateway) are stored in one macOS Keychain item named `rusty-mstsc`, so you are asked for Keychain access once, not once per host.
 - **Certificate prompts:** the prompt for an untrusted (for example, self-signed) server certificate is brought to the front of the app.
 - **Files:**
 
