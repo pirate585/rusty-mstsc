@@ -1,0 +1,20 @@
+[package]
+name = "rusty-mstsc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+dirs = "5"
+keyring = { version = "3", features = ["apple-native"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# optional: `cargo install cargo-bundle && cargo bundle --release` -> .app
+[package.metadata.bundle]
+name = "rusty-mstsc"
+identifier = "org.pirate585.rusty-mstsc"
