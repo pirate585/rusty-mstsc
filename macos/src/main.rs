@@ -50,6 +50,7 @@ struct Hist { server: String, user: String, gw: String }
 #[derive(Clone, Default)]
 struct CredPrompt { user: String, pass: String, gw_user: String, gw_pass: String, need_gw: bool }
 
+struct Session { child: Child, server: String, user: String, log: PathBuf, front_until: Option<Instant> }
 struct App {
     tab: Tab,
     server: String, user: String, pass: String, save_cred: bool,
@@ -62,7 +63,6 @@ struct App {
     hist: Vec<Hist>,
     freerdp: String,
     update_src: String,
-    child: Option<Child>,
     loglevel: String,
     monitor: Option<(u32, u32)>,
     upd: Arc<Mutex<Option<(String, String)>>>,
@@ -73,7 +73,8 @@ struct App {
     vault: Vec<(String, String, String)>, // saved RDP logons: host, user, password
     vault_saved: String,                  // what the Keychain item currently holds
     vault_locked: bool,                   // Keychain read failed: never overwrite the item
-    front_until: Option<Instant>,         // keep handing focus to the session process until it is frontmost
+    sessions: Vec<Session>,
+    last_log: PathBuf,
 }
 
 // macOS only lets the ACTIVE app hand focus to another app. sdl-freerdp is a background child, so its
@@ -129,10 +130,10 @@ fn host_of(server: &str) -> String {
     let h = server.trim();
     if h.matches(':').count() == 1 { h.split(':').next().unwrap_or(h).to_string() } else { h.to_string() }
 }
-fn log_path() -> PathBuf {
+fn log_path(slot: usize) -> PathBuf {
     let d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Library/Logs/rusty-mstsc");
     let _ = std::fs::create_dir_all(&d);
-    d.join("freerdp.log")
+    d.join(if slot == 0 { "freerdp.log".to_string() } else { format!("freerdp-{}.log", slot + 1) })
 }
 // last few ERROR lines of the FreeRDP log (trimmed of timestamp/pid noise)
 fn tail_errors(p: &PathBuf) -> String {
@@ -214,9 +215,10 @@ impl App {
             auth: 2,
             gw: Gw::default(), gw_draft: Gw::default(), gw_open: false,
             status: String::new(), hist: vec![], freerdp: String::new(), update_src: DEFAULT_UPDATE_SRC.into(),
-            child: None, loglevel: String::new(), monitor: None, upd: Arc::new(Mutex::new(None)),
+            loglevel: String::new(), monitor: None, upd: Arc::new(Mutex::new(None)),
             upd_prompt: None, cur_file: None, confirm_save: None, cred: None,
-            vault: vec![], vault_saved: String::new(), vault_locked: false, front_until: None,
+            vault: vec![], vault_saved: String::new(), vault_locked: false,
+            sessions: vec![], last_log: log_path(0),
         };
         a.cfg_load();
         if !a.update_src.is_empty() && a.update_src != "off" {
@@ -325,7 +327,7 @@ impl App {
         let mut dirs: Vec<PathBuf> = vec![];
         // 1) bundled copy: rusty-mstsc.app/Contents/Resources/freerdp/bin
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(contents) = exe.parent().and_then(|p| p.parent()) { dirs.push(contents.join("Resources/freerdp/bin")); }
+            if let Some(contents) = exe.parent().and_then(|p| p.parent()) { dirs.push(contents.join("Helpers/rusty-session.app/Contents/MacOS")); }
         }
         // 2) dev build: vendor/freerdp/bin (made by build-app.sh)
         dirs.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/freerdp/bin")));
@@ -383,7 +385,6 @@ impl App {
     }
 
     fn connect(&mut self) {
-        if self.child.is_some() { self.status = "Session already running".into(); return; }
         let server = self.server.trim().to_string();
         if server.is_empty() { self.status = "Enter computer name".into(); return; }
         if self.gw.mode == 1 {
@@ -407,22 +408,32 @@ impl App {
         if self.save_cred && !user.is_empty() && !pass.is_empty() && !self.vault_put(&key, &user, &pass) {
             self.status = "Could not save credentials".into();
         }
+        if self.sessions.iter().any(|s| s.server.eq_ignore_ascii_case(&server) && s.user.eq_ignore_ascii_case(&user)) {
+            self.status = format!("Session to {} already running", server); return;
+        }
         let Some(bin) = self.find_freerdp() else { self.status = "Bundled FreeRDP missing. Build with ./build-app.sh (or brew install freerdp)".into(); return };
         let args = self.build_args(&server, &user, &pass);
         if args.iter().any(|a| a.contains('\n')) { self.status = "Invalid character (newline) in a field".into(); return; }
-        let log = log_path();
+        let log = (0..).map(log_path).find(|p| self.sessions.iter().all(|s| &s.log != p)).unwrap();
         let (so, se) = match std::fs::File::create(&log).and_then(|f| f.try_clone().map(|g| (f, g))) {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
             Err(_) => (Stdio::null(), Stdio::null()),
         };
-        let mut child = match Command::new(&bin).arg("/args-from:stdin")
-            .stdin(Stdio::piped()).stdout(so).stderr(se).spawn() {
+        let mut cmd = Command::new(&bin);
+        if std::env::var_os("SSL_CERT_FILE").is_none() {
+            cmd.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+        }
+        cmd.env("SDL_MAC_BACKGROUND_APP", "1");
+        let mut child = match cmd.arg("/args-from:stdin")
+        .stdin(Stdio::piped()).stdout(so).stderr(se).spawn() {
             Ok(c) => c,
             Err(e) => { self.status = format!("Cannot start {}: {}", bin.display(), e); return; }
         };
         if let Some(mut si) = child.stdin.take() { let _ = si.write_all((args.join("\n") + "\n").as_bytes()); }
-        self.child = Some(child);
-        self.front_until = Some(Instant::now() + Duration::from_secs(10));
+        for s in &mut self.sessions { s.front_until = None; } // only newest takes focus
+        self.last_log = log.clone();
+        self.sessions.push(Session { child, server: server.clone(), user: user.clone(), log,
+            front_until: Some(Instant::now() + Duration::from_secs(10)) });
         self.status = "Session started".into();
         self.hist.retain(|h| !h.server.eq_ignore_ascii_case(&server));
         self.hist.insert(0, Hist { server, user: self.user.clone(), gw: if self.gw.mode == 1 { self.gw.host.trim().into() } else { String::new() } });
@@ -434,6 +445,7 @@ impl App {
         let Some(h) = self.hist.get(i).cloned() else { return };
         self.server = h.server.clone();
         self.user = h.user;
+        self.pass.clear(); self.save_cred = false;
         if !h.gw.is_empty() { self.gw.mode = 1; self.gw.host = h.gw; }
         if let Some((u, p)) = self.vault_find(&host_of(&h.server)) {
             if self.user.is_empty() || self.user == u { self.user = u; self.pass = p; self.save_cred = true; }
@@ -632,26 +644,30 @@ impl eframe::App for App {
             let ppp = ctx.pixels_per_point();
             self.monitor = Some(((m.x * ppp).round() as u32, (m.y * ppp).round() as u32));
         }
-        // session process watcher
-        if let Some(c) = self.child.as_mut() {
-            if let Ok(Some(st)) = c.try_wait() {
-                let e = tail_errors(&log_path());
-                self.status = if st.success() && e.is_empty() { "Session ended".into() } else { format!("Session ended ({})\n{}", st, e) };
-                self.child = None;
-                self.front_until = None;
+        let mut i = 0;
+        while i < self.sessions.len() {
+            let s = &mut self.sessions[i];
+            if let Ok(Some(st)) = s.child.try_wait() {
+                let e = tail_errors(&s.log);
+                self.status = if st.success() && e.is_empty() { format!("{}: session ended", s.server) }
+                    else { format!("{}: session ended ({})\n{}", s.server, st, e) };
+                self.last_log = s.log.clone();
+                self.sessions.remove(i);
+                continue;
             }
-            ctx.request_repaint_after(Duration::from_millis(500));
+            if let Some(t) = s.front_until {
+                if Instant::now() > t || front::activate(s.child.id()) { s.front_until = None; }
+                else { ctx.request_repaint_after(Duration::from_millis(200)); }
+            }
+            i += 1;
         }
-        // bring the session process (and its certificate popup) in front of this window
-        if let (Some(t), Some(c)) = (self.front_until, self.child.as_ref()) {
-            if Instant::now() > t || front::activate(c.id()) { self.front_until = None; } else { ctx.request_repaint_after(Duration::from_millis(200)); }
-        }
+        if !self.sessions.is_empty() { ctx.request_repaint_after(Duration::from_millis(500)); }
         if self.upd_prompt.is_none() { self.upd_prompt = self.upd.lock().unwrap().take(); }
 
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             if !self.status.is_empty() { ui.add(egui::Label::new(self.status.clone()).wrap()); }
             ui.horizontal(|ui| {
-                if log_path().exists() && ui.button("Open log").clicked() { let _ = Command::new("open").arg(log_path()).spawn(); }
+                if self.last_log.exists() && ui.button("Open log").clicked() { let _ = Command::new("open").arg(&self.last_log).spawn(); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_sized([90.0, 26.0], egui::Button::new("Connect")).clicked() { self.connect(); }
                 });

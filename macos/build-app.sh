@@ -14,7 +14,7 @@ command -v brew >/dev/null || { echo "Homebrew required on build machine"; exit 
 brew install cmake ninja pkg-config git sdl3 sdl3_ttf sdl3_image openssl@3 cjson dylibbundler >/dev/null
 
 # ---- 1. FreeRDP from source: channels compiled in (no dlopen addins), no X11/server/proxy ----
-if [ ! -f "$VENDOR/.stamp-nodialog-12" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
+if [ ! -f "$VENDOR/.stamp-nodialog-13" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
   rm -rf "$SRC"; mkdir -p "$SRC" "$VENDOR"
   git clone --depth 1 --branch "$FREERDP_REF" https://github.com/FreeRDP/FreeRDP.git "$SRC"
   # hide the SDL "Connecting..." popup (big-font window): make its show/raise calls no-ops
@@ -114,11 +114,12 @@ HPP
     -DWITH_CLIENT_SDL=ON -DWITH_CLIENT=ON -DWITH_X11=OFF -DWITH_WAYLAND=OFF \
     -DWITH_SERVER=OFF -DWITH_SHADOW=OFF -DWITH_PROXY=OFF -DWITH_SAMPLE=OFF -DWITH_MANPAGES=OFF \
     -DWITH_FFMPEG=OFF -DWITH_SWSCALE=OFF -DWITH_CAIRO=OFF -DWITH_FUSE=OFF \
+    -DWITH_INTERNAL_MD4=ON -DWITH_INTERNAL_MD5=ON -DWITH_INTERNAL_RC4=ON \
     -DCHANNEL_URBDRC=OFF -DCHANNEL_URBDRC_CLIENT=OFF   # USB redirection (needs libusb) - not needed
   cmake --build "$SRC/b"
   cmake --install "$SRC/b"
   cp "$SRC/LICENSE" "$VENDOR/LICENSE"
-  touch "$VENDOR/.stamp-nodialog-12"
+  touch "$VENDOR/.stamp-nodialog-13"
 fi
 BIN="$(ls "$VENDOR"/bin/sdl*freerdp* | head -1)"
 
@@ -127,13 +128,25 @@ cargo build --release
 
 # ---- 3. assemble .app ----
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/freerdp/bin" "$APP/Contents/Frameworks"
+HELPER="$APP/Contents/Helpers/rusty-session.app/Contents"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/freerdp" "$APP/Contents/Frameworks" "$HELPER/MacOS"
 cp target/release/rusty-mstsc "$APP/Contents/MacOS/"
-cp "$BIN" "$APP/Contents/Resources/freerdp/bin/"
+cp "$BIN" "$HELPER/MacOS/"
 cp "$VENDOR/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE"
-FBIN="$APP/Contents/Resources/freerdp/bin/$(basename "$BIN")"
+FBIN="$HELPER/MacOS/$(basename "$BIN")"
+cat > "$HELPER/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>rusty-mstsc session</string>
+<key>CFBundleIdentifier</key><string>org.pirate585.rusty-mstsc.session</string>
+<key>CFBundleExecutable</key><string>$(basename "$BIN")</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
 # copy every dylib the FreeRDP client needs into Contents/Frameworks and rewrite load paths
-dylibbundler -of -b -x "$FBIN" -d "$APP/Contents/Frameworks" -p "@executable_path/../../../Frameworks/" \
+dylibbundler -of -b -x "$FBIN" -d "$APP/Contents/Frameworks" -p "@executable_path/../../../../Frameworks/" \
   -s "$VENDOR/lib" -s "$(brew --prefix)/lib"
 # ---- minimum macOS version, measured from the binaries ----
 # Homebrew libraries (SDL3, openssl, ...) are built for the build machine's macOS, so the app can fail to start

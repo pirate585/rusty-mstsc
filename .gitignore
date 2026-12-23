@@ -5,3 +5,4 @@ target/
 macos/build/
 macos/target/
 macos/dist/
+.DS_Store
