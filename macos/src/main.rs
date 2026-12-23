@@ -75,6 +75,9 @@ struct App {
     vault_locked: bool,                   // Keychain read failed: never overwrite the item
     sessions: Vec<Session>,
     last_log: PathBuf,
+    upd_result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    upd_busy: bool,
+    upd_manual: bool,
 }
 
 // macOS only lets the ACTIVE app hand focus to another app. sdl-freerdp is a background child, so its
@@ -204,6 +207,44 @@ fn check_update(src: String, slot: Arc<Mutex<Option<(String, String)>>>) {
     }
 }
 
+const XATTR_CMD: &str = "xattr -dr com.apple.quarantine /Applications/rusty-mstsc.app";
+
+fn ok(c: &mut Command) -> Result<(), String> {
+    let name = c.get_program().to_string_lossy().into_owned();
+    match c.status() { Ok(s) if s.success() => Ok(()), _ => Err(format!("{} failed", name)) }
+}
+// returns the .app path to relaunch
+fn install_update(page: &str, ver: &str) -> Result<PathBuf, String> {
+    let (base, tag) = page.split_once("/releases/tag/").ok_or("no direct download")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|x| x == "app"))
+        .ok_or("not running from .app")?.to_path_buf();
+    if app.to_string_lossy().contains("/AppTranslocation/") { return Err("move app to /Applications first".into()); }
+    let tmp = std::env::temp_dir().join(format!("rusty-mstsc-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let zip = format!("rusty-mstsc-{}-macos-arm64.zip", ver);
+    for f in [zip.clone(), format!("{}.sha256", zip)] {
+        ok(Command::new("curl").args(["-sSfL", "--max-time", "600", "-o"]).arg(tmp.join(&f))
+            .arg(format!("{}/releases/download/{}/{}", base, tag, f)))?;
+    }
+    ok(Command::new("shasum").args(["-a", "256", "-c"]).arg(format!("{}.sha256", zip)).current_dir(&tmp))?;
+    ok(Command::new("ditto").args(["-x", "-k"]).arg(tmp.join(&zip)).arg(&tmp))?;
+    let new = tmp.join("rusty-mstsc.app");
+    ok(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&new))?;
+    let old = app.with_extension("app.old");
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(&app, &old).map_err(|e| format!("cannot replace app: {}", e))?;
+    if let Err(e) = ok(Command::new("ditto").arg(&new).arg(&app)) {
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::rename(&old, &app); // roll back
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(app)
+}
+
 impl App {
     fn new() -> Self {
         let mut a = App {
@@ -219,6 +260,7 @@ impl App {
             upd_prompt: None, cur_file: None, confirm_save: None, cred: None,
             vault: vec![], vault_saved: String::new(), vault_locked: false,
             sessions: vec![], last_log: log_path(0),
+            upd_result: Arc::new(Mutex::new(None)), upd_busy: false, upd_manual: false,
         };
         a.cfg_load();
         if !a.update_src.is_empty() && a.update_src != "off" {
@@ -796,10 +838,30 @@ impl eframe::App for App {
             let (mut go, mut later) = (false, false);
             egui::Window::new("rusty-mstsc update").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label(format!("rusty-mstsc {} is available (current {}).", ver, VERSION));
-                ui.horizontal(|ui| { if ui.button("Open release page").clicked() { go = true; } if ui.button("Later").clicked() { later = true; } });
+                if self.upd_busy { ui.spinner(); ui.label("Downloading and installing..."); return; }
+                if self.upd_manual {
+                    ui.label("Install manually, then run in Terminal:");
+                    ui.monospace(XATTR_CMD);
+                    if ui.button("Copy command").clicked() { ui.ctx().copy_text(XATTR_CMD.into()); }
+                    if ui.button("Open release page").clicked() { open_url(&page); }
+                } else if ui.button("Update and restart").clicked() { go = true; }
+                if ui.button("Later").clicked() { later = true; }
             });
-            if go { open_url(&page); self.upd_prompt = None; }
+            if go {
+                if !self.sessions.is_empty() { self.status = "Close all sessions before updating".into(); }
+                else {
+                    self.upd_busy = true;
+                    let (slot, c, v, p) = (self.upd_result.clone(), ctx.clone(), ver.clone(), page.clone());
+                    std::thread::spawn(move || { let r = install_update(&p, &v); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
+                }
+            }
             if later { self.upd_prompt = None; }
+        }
+        let done = self.upd_result.lock().unwrap().take();
+        match done {
+            Some(Ok(app)) => { let _ = Command::new("open").arg("-n").arg(app).spawn(); std::process::exit(0); }
+            Some(Err(e)) => { self.upd_busy = false; self.upd_manual = true; self.status = format!("Update failed: {}", e); }
+            None => {}
         }
     }
 }
