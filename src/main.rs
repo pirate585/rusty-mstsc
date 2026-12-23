@@ -11,7 +11,8 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_MENU};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -62,6 +63,13 @@ const ID_RECON: isize = 27;
 const ID_AUTH: isize = 28;
 const ID_GWSET: isize = 29;
 const ID_SAVECRED: isize = 33;
+const ID_CREDEDIT: isize = 34;
+const ID_CREDDEL: isize = 35;
+const ID_MIC: isize = 36;
+const ID_WEBAUTHN: isize = 37;
+const ID_CREDLBL: isize = 38;
+const IID_NONSCRIPTABLE5: u128 = 0x4F6996D5_D7B1_412C_B0FF_063718566907;
+const TIMER_RESIZE: usize = 1;
 // gateway dialog ids
 const D_AUTO: isize = 401;
 const D_USE: isize = 402;
@@ -161,6 +169,29 @@ impl Disp {
     unsafe fn call(&self, n: &str) -> Result<VARIANT> {
         self.invoke(n, DISPATCH_METHOD, &mut [])
     }
+    // newest versioned interface first: AdvancedSettings9 .. AdvancedSettings2, AdvancedSettings.
+    // IDispatch on the base interface does not expose later members.
+    unsafe fn newest(&self, base: &str, max: u32) -> Option<Disp> {
+        for n in (2..=max).rev() {
+            if let Some(d) = self.child(&format!("{base}{n}")) { return Some(d); }
+        }
+        self.child(base)
+    }
+    unsafe fn set(&self, n: &'static str, v: impl ToV, failed: &mut Vec<&'static str>) {
+        if !self.put(n, v) { failed.push(n); }
+    }
+    // IMsRdpClientNonScriptable5::put_UseMultimon, vtable slot 53
+    // (IUnknown 3 + NonScriptable 10 + 2 (v1) + 2 (v2) + 20 (v3) + 16 (v4))
+    unsafe fn set_multimon(&self, on: bool) -> bool {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if self.0.query(&GUID::from_u128(IID_NONSCRIPTABLE5), &mut p).is_err() || p.is_null() { return false; }
+        let unk = IUnknown::from_raw(p);
+        let vt = *(p as *mut *const usize);
+        let f: unsafe extern "system" fn(*mut c_void, VARIANT_BOOL) -> HRESULT = std::mem::transmute(*vt.add(53));
+        let ok = f(p, VARIANT_BOOL(if on { -1 } else { 0 })).is_ok();
+        drop(unk);
+        ok
+    }
     // target-host password: IMsRdpClientNonScriptable::put_ClearTextPassword (vtable slot 3)
     unsafe fn set_password(&self, pw: &str) -> bool {
         let mut p: *mut c_void = std::ptr::null_mut();
@@ -177,7 +208,7 @@ impl Disp {
 
 // ================= event sink (dispinterface IMsTscAxEvents) =================
 #[implement(IDispatch)]
-struct Sink { hwnd: isize }
+struct Sink { hwnd: isize, sid: u32 }
 impl IDispatch_Impl for Sink_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> { Ok(0) }
     fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> { Err(E_NOTIMPL.into()) }
@@ -190,7 +221,8 @@ impl IDispatch_Impl for Sink_Impl {
             if !p.is_null() && (*p).cArgs >= 1 && !(*p).rgvarg.is_null() {
                 arg = vget_i32(&*(*p).rgvarg).unwrap_or(0);
             }
-            let _ = PostMessageW(Some(HWND(self.hwnd as *mut c_void)), WM_RDP_EVENT, WPARAM(id as usize), LPARAM(arg as isize));
+            let _ = PostMessageW(Some(HWND(self.hwnd as *mut c_void)), WM_RDP_EVENT,
+                WPARAM(((self.sid as usize) << 16) | (id as usize & 0xffff)), LPARAM(arg as isize));
         }
         Ok(())
     }
@@ -226,24 +258,53 @@ impl Default for GwCfg {
     fn default() -> Self { GwCfg { mode: 2, host: String::new(), logon: 0, bypass: false, token: String::new(), share: false } }
 }
 
-struct State {
-    main: HWND,
-    sess: HWND,
-    panels: Vec<HWND>,
-    rdp: Option<Disp>,
+struct Session {
+    id: u32,
+    win: HWND,
+    rdp: Disp,
     cp: Option<IConnectionPoint>,
     cookie: u32,
+    server: String,
+    dynres: bool,       // false with multimon
+    last: (i32, i32),   // size last sent to the server
+    retries: u8,
+}
+
+struct State {
+    main: HWND,
+    panels: Vec<HWND>,
+    sessions: Vec<Session>,
+    next_id: u32,
     hist: Vec<Hist>,
     cur_file: Option<String>,
     gw: GwCfg,
     sign: String,
     update: String,
-    fonts: (HFONT, HFONT),
+    ui: String,          // last-used Display / Local Resources / Experience / Advanced settings
+    no_persist: bool,    // settings came from a .rdp file or /f: don't overwrite last-used
+    admin: bool,
+    temps: Vec<(std::path::PathBuf, std::time::Instant)>,
+    fonts: (HFONT, HFONT, HFONT),
 }
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State {
-        main: HWND::default(), sess: HWND::default(), panels: vec![], rdp: None, cp: None, cookie: 0,
-        hist: vec![], cur_file: None, gw: GwCfg::default(), sign: String::new(), update: String::new(), fonts: (HFONT::default(), HFONT::default()) });
+        main: HWND::default(), panels: vec![], sessions: vec![], next_id: 1,
+        hist: vec![], cur_file: None, gw: GwCfg::default(), sign: String::new(), update: String::new(),
+        ui: String::new(), no_persist: false, admin: false, temps: vec![],
+        fonts: (HFONT::default(), HFONT::default(), HFONT::default()) });
+}
+
+// ================= DPI / system paths =================
+static DPI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
+fn dpi() -> i32 { DPI.load(std::sync::atomic::Ordering::Relaxed) }
+fn sc(v: i32) -> i32 { v * dpi() / 96 }
+
+// full System32 path: no lookup in the app folder
+fn sys_exe(name: &str) -> std::path::PathBuf {
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    let dir = if n == 0 || n >= b.len() { "C:\\Windows\\System32".into() } else { String::from_utf16_lossy(&b[..n]) };
+    std::path::Path::new(&dir).join(name)
 }
 
 fn cfg_path() -> std::path::PathBuf {
@@ -264,6 +325,7 @@ fn cfg_load() {
                 "hist" => st.hist.push(Hist { server: g(0), user: g(1), gw: g(2) }),
                 "sign" => st.sign = g(0).trim().to_string(),
                 "update" => st.update = g(0).trim().to_string(),
+                "ui" => st.ui = g(0).trim().to_string(),
                 "gw" => st.gw = GwCfg {
                     mode: g(0).parse().unwrap_or(2),
                     host: g(1),
@@ -284,6 +346,7 @@ fn cfg_save() {
         for h in &st.hist { o += &format!("hist={}|{}|{}\n", h.server, h.user, h.gw); }
         if !st.update.is_empty() { o += &format!("update={}\n", st.update); }
         if !st.sign.is_empty() { o += &format!("sign={}\n", st.sign); }
+        if !st.ui.is_empty() { o += &format!("ui={}\n", st.ui); }
         // last RD Gateway settings; token is DPAPI-encrypted (current Windows user only)
         let g = &st.gw;
         let tok = if g.token.is_empty() { String::new() } else { unsafe { dpapi_hex(&g.token) }.unwrap_or_default() };
@@ -316,6 +379,18 @@ unsafe fn csel(h: HWND, id: isize) -> i32 { SendMessageW(ctl(h, id), CB_GETCURSE
 unsafe fn set_csel(h: HWND, id: isize, i: i32) { SendMessageW(ctl(h, id), CB_SETCURSEL, Some(WPARAM(i as usize)), None); }
 unsafe fn slider(h: HWND) -> i32 { SendMessageW(ctl(h, ID_SLIDER), 0x400, None, None).0 as i32 }
 
+// Ctrl+A = select all in any edit box (incl. the edit inside the Computer combo).
+// true = handled; skip TranslateMessage so no WM_CHAR beep. Alt excluded: AltGr sends Ctrl+Alt.
+unsafe fn select_all_key(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != VK_A.0 as usize { return false; }
+    if GetKeyState(VK_CONTROL.0 as i32) >= 0 || GetKeyState(VK_MENU.0 as i32) < 0 { return false; }
+    let mut cls = [0u16; 16];
+    let n = GetClassNameW(msg.hwnd, &mut cls) as usize;
+    if !String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("Edit") { return false; }
+    SendMessageW(msg.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    true
+}
+
 unsafe fn mk(parent: HWND, cls: &str, txt: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize) -> HWND {
     let hi = GetModuleHandleW(None).unwrap();
     let edge = cls == "EDIT" || cls == "COMBOBOX";
@@ -323,9 +398,9 @@ unsafe fn mk(parent: HWND, cls: &str, txt: &str, style: u32, x: i32, y: i32, w: 
         if edge && cls == "EDIT" { WS_EX_CLIENTEDGE } else { WINDOW_EX_STYLE(0) },
         &HSTRING::from(cls), &HSTRING::from(txt),
         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-        x, y, w, h, Some(parent), Some(HMENU(id as *mut _)), Some(hi.into()), None,
+        sc(x), sc(y), sc(w), sc(h), Some(parent), Some(HMENU(id as *mut _)), Some(hi.into()), None,
     ).unwrap();
-    SendMessageW(c, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), Some(LPARAM(1)));
+    SendMessageW(c, WM_SETFONT, Some(WPARAM(ST.with(|s| s.borrow().fonts.2).0 as usize)), Some(LPARAM(1)));
     c
 }
 unsafe fn combo_fill(c: HWND, items: &[&str], sel: usize) {
@@ -369,13 +444,14 @@ unsafe fn create_controls(h: HWND) {
     RegisterClassW(&pc);
 
     // banner
-    let f1 = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-    let f2 = CreateFontW(-28, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    let f1 = CreateFontW(-sc(18), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    let f2 = CreateFontW(-sc(28), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    let f3 = CreateFontW(-sc(11), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, 0, w!("MS Shell Dlg 2"));
+    ST.with(|s| s.borrow_mut().fonts = (f1, f2, f3));
     let a = mk(h, "STATIC", "Remote Desktop", 0, 20, 10, 370, 24, ID_H1);
     let b = mk(h, "STATIC", "rusty-mstsc", 0, 20, 34, 370, 40, ID_H2);
     SendMessageW(a, WM_SETFONT, Some(WPARAM(f1.0 as usize)), Some(LPARAM(1)));
     SendMessageW(b, WM_SETFONT, Some(WPARAM(f2.0 as usize)), Some(LPARAM(1)));
-    ST.with(|s| s.borrow_mut().fonts = (f1, f2));
 
     // tab control
     let tab = mk(h, "SysTabControl32", "", (WS_CLIPSIBLINGS | WS_TABSTOP).0, 6, 84, 396, 368, ID_TAB);
@@ -386,8 +462,8 @@ unsafe fn create_controls(h: HWND) {
     }
     let mut panels = vec![];
     for _ in 0..5 {
-        let p = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RmPanel"), w!(""),
-            WS_CHILD | WS_CLIPCHILDREN, PX, PY, PW, PH, Some(h), None, Some(hi.into()), None).unwrap();
+        let p = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmPanel"), w!(""),
+            WS_CHILD | WS_CLIPCHILDREN, sc(PX), sc(PY), sc(PW), sc(PH), Some(h), None, Some(hi.into()), None).unwrap();
         panels.push(p);
     }
     ST.with(|s| s.borrow_mut().panels = panels.clone());
@@ -396,7 +472,7 @@ unsafe fn create_controls(h: HWND) {
 
     // ---- General ----
     let p = panels[0];
-    mk(p, "BUTTON", "Logon settings", grp, 8, 4, 364, 168, 0);
+    mk(p, "BUTTON", "Logon settings", grp, 8, 4, 364, 188, 0);
     mk(p, "STATIC", "Enter the name of the remote computer.", 0, 24, 22, 340, 18, 0);
     mk(p, "STATIC", "Computer:", 0, 24, 54, 70, 18, 0);
     mk(p, "COMBOBOX", "", 2 | 0x40 | WS_VSCROLL.0 | t, 100, 50, 262, 220, ID_SERVER);
@@ -404,12 +480,15 @@ unsafe fn create_controls(h: HWND) {
     mk(p, "EDIT", "", auto | t, 100, 80, 262, 22, ID_USER);
     mk(p, "STATIC", "Password:", 0, 24, 114, 70, 18, 0);
     mk(p, "EDIT", "", auto | pw | t, 100, 110, 262, 22, ID_PASS);
-    mk(p, "BUTTON", "Allow me to save credentials", chk | t, 24, 140, 330, 20, ID_SAVECRED);
-    mk(p, "BUTTON", "Connection settings", grp, 8, 184, 364, 100, 0);
-    mk(p, "STATIC", "Save the current connection settings to an RDP file or open a saved connection.", 0, 24, 204, 340, 34, 0);
-    mk(p, "BUTTON", "Save", t, 24, 248, 100, 24, ID_SAVE);
-    mk(p, "BUTTON", "Save As...", t, 134, 248, 100, 24, ID_SAVEAS);
-    mk(p, "BUTTON", "Open...", t, 244, 248, 100, 24, ID_OPEN);
+    mk(p, "BUTTON", "Allow me to save credentials", chk | t, 24, 140, 200, 20, ID_SAVECRED);
+    mk(p, "BUTTON", "Edit...", t, 232, 138, 62, 23, ID_CREDEDIT);
+    mk(p, "BUTTON", "Delete", t, 300, 138, 62, 23, ID_CREDDEL);
+    mk(p, "STATIC", "", 0, 24, 165, 340, 16, ID_CREDLBL);
+    mk(p, "BUTTON", "Connection settings", grp, 8, 200, 364, 100, 0);
+    mk(p, "STATIC", "Save the current connection settings to an RDP file or open a saved connection.", 0, 24, 220, 340, 34, 0);
+    mk(p, "BUTTON", "Save", t, 24, 264, 100, 24, ID_SAVE);
+    mk(p, "BUTTON", "Save As...", t, 134, 264, 100, 24, ID_SAVEAS);
+    mk(p, "BUTTON", "Open...", t, 244, 264, 100, 24, ID_OPEN);
 
     // ---- Display ----
     let p = panels[1];
@@ -435,6 +514,7 @@ unsafe fn create_controls(h: HWND) {
     mk(p, "STATIC", "Configure remote audio settings.", 0, 24, 22, 340, 16, 0);
     let c = mk(p, "COMBOBOX", "", dl | t, 24, 44, 260, 120, ID_AUDIO);
     combo_fill(c, &["Play on this computer", "Play on remote computer", "Do not play"], 0);
+    mk(p, "BUTTON", "Microphone", chk | t, 290, 45, 78, 20, ID_MIC);
     mk(p, "BUTTON", "Keyboard", grp, 8, 92, 364, 84, 0);
     mk(p, "STATIC", "Apply Windows key combinations:", 0, 24, 110, 340, 16, 0);
     let c = mk(p, "COMBOBOX", "", dl | t, 24, 132, 260, 120, ID_KEYB);
@@ -445,6 +525,8 @@ unsafe fn create_controls(h: HWND) {
     mk(p, "BUTTON", "Clipboard", chk | t, 130, 240, 100, 20, ID_CLIP);
     mk(p, "BUTTON", "Drives", chk | t, 236, 240, 70, 20, ID_DRIVES);
     mk(p, "BUTTON", "Smart cards", chk | t, 310, 240, 62, 20, ID_SMART);
+    mk(p, "BUTTON", "WebAuthn (Windows Hello or security keys)", chk | t, 24, 260, 340, 20, ID_WEBAUTHN);
+    set_check(h, ID_WEBAUTHN, true);
     set_check(h, ID_PRINT, true);
     set_check(h, ID_CLIP, true);
 
@@ -510,18 +592,58 @@ unsafe fn refresh_hist(h: HWND) {
         SendMessageW(c, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
     });
 }
+unsafe fn apply_hist(h: HWND, e: &Hist) {
+    set_text(h, ID_SERVER, &e.server);
+    set_text(h, ID_USER, &e.user);
+    set_text(h, ID_PASS, ""); // password typed for another host
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if !e.gw.is_empty() { s.gw.mode = 1; s.gw.host = e.gw.clone(); }
+        else if s.gw.mode == 1 { s.gw.mode = 2; } // don't carry previous gateway to a direct host
+    });
+    update_cred_btns(h);
+}
 unsafe fn hist_pick(h: HWND) {
     let i = csel(h, ID_SERVER);
     if i < 0 { return; }
-    let e = ST.with(|st| st.borrow().hist.get(i as usize).cloned());
-    if let Some(e) = e {
-        set_text(h, ID_SERVER, &e.server);
-        set_text(h, ID_USER, &e.user);
-        if !e.gw.is_empty() {
-            ST.with(|s| { let mut s = s.borrow_mut(); s.gw.mode = 1; s.gw.host = e.gw.clone(); });
-        }
-    }
+    if let Some(e) = ST.with(|st| st.borrow().hist.get(i as usize).cloned()) { apply_hist(h, &e); }
 }
+
+// ================= last-used settings =================
+const UI_CHECKS: [isize; 14] = [ID_MON, ID_BAR, ID_PRINT, ID_CLIP, ID_DRIVES, ID_SMART,
+    ID_F0, ID_F0 + 1, ID_F0 + 2, ID_F0 + 3, ID_F0 + 4, ID_F0 + 5, ID_BMP, ID_RECON];
+const UI_COMBOS: [isize; 5] = [ID_COLOR, ID_AUDIO, ID_KEYB, ID_PERF, ID_AUTH];
+
+unsafe fn set_slider(h: HWND, i: i32) {
+    SendMessageW(ctl(h, ID_SLIDER), 0x405, Some(WPARAM(1)), Some(LPARAM(i as isize)));
+    update_size_lbl(h);
+}
+unsafe fn ui_apply(h: HWND, v: &str) {
+    let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+    let base = 2 + UI_CHECKS.len() + UI_COMBOS.len();
+    if n.len() < base { return; }
+    if n.len() >= base + 2 {
+        set_check(h, ID_MIC, n[base] != 0);
+        set_check(h, ID_WEBAUTHN, n[base + 1] != 0);
+    }
+    set_slider(h, n[0].clamp(0, 8));
+    set_check(h, ID_SAVECRED, n[1] != 0);
+    for (i, id) in UI_CHECKS.iter().enumerate() { set_check(h, *id, n[2 + i] != 0); }
+    for (i, id) in UI_COMBOS.iter().enumerate() { set_csel(h, *id, n[2 + UI_CHECKS.len() + i].max(0)); }
+}
+// remember current settings (unless from .rdp//f) and write config
+unsafe fn persist(h: HWND) {
+    if !ST.with(|s| s.borrow().no_persist) {
+        let mut n = vec![slider(h), checked(h, ID_SAVECRED) as i32];
+        n.extend(UI_CHECKS.iter().map(|id| checked(h, *id) as i32));
+        n.extend(UI_COMBOS.iter().map(|id| csel(h, *id)));
+        n.extend([ID_MIC, ID_WEBAUTHN].iter().map(|id| checked(h, *id) as i32));
+        let v = n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        ST.with(|s| s.borrow_mut().ui = v);
+    }
+    cfg_save();
+}
+
 // ================= .rdp file =================
 fn rdp_read(path: &str) -> Option<String> {
     let b = std::fs::read(path).ok()?;
@@ -529,6 +651,27 @@ fn rdp_read(path: &str) -> Option<String> {
         let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         Some(String::from_utf16_lossy(&u))
     } else { Some(String::from_utf8_lossy(&b).into_owned()) }
+}
+// UTF-16LE + BOM + CRLF, same as mstsc
+fn rdp_write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut b = vec![0xFF, 0xFE];
+    for l in text.lines() {
+        b.extend(l.encode_utf16().chain("\r\n".encode_utf16()).flat_map(|c| c.to_le_bytes()));
+    }
+    std::fs::write(path, b)
+}
+// keep lines of the opened file that this UI does not manage
+fn rdp_merge(new: &str, old: &str) -> String {
+    let key = |l: &str| l.split(':').next().unwrap_or("").trim().to_lowercase();
+    // never carry over: secrets, port (now in full address), signature (invalid after edit)
+    let mut own: std::collections::HashSet<String> =
+        ["password 51", "gatewayaccesstoken", "server port", "signature", "signscope"].iter().map(|s| s.to_string()).collect();
+    own.extend(new.lines().map(key));
+    let mut out = new.to_string();
+    for l in old.lines() {
+        if l.contains(':') && !own.contains(&key(l)) { out += l; out.push('\n'); }
+    }
+    out
 }
 unsafe fn file_dialog(h: HWND, save: bool) -> Option<String> {
     let mut buf = [0u16; 520];
@@ -550,8 +693,13 @@ unsafe fn file_dialog(h: HWND, save: bool) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 unsafe fn rdp_load(h: HWND) {
-    let Some(p) = file_dialog(h, false) else { return };
-    let Some(t) = rdp_read(&p) else { set_status(h, "Cannot read file"); return };
+    if let Some(p) = file_dialog(h, false) { rdp_load_path(h, p); }
+}
+unsafe fn rdp_load_path(h: HWND, p: String) -> bool {
+    let Some(t) = rdp_read(&p) else { set_status(h, "Cannot read file"); return false };
+    set_text(h, ID_USER, "");
+    set_text(h, ID_PASS, "");
+    let (mut port, mut ct, mut auto, mut admin) = (0, 0, -1, false);
     let (mut dw, mut dh, mut full) = (0, 0, false);
     let (mut gh, mut gum, mut gcs, mut share, mut tok) = (String::new(), -1i32, -1i32, false, String::new());
     for l in t.lines() {
@@ -566,6 +714,18 @@ unsafe fn rdp_load(h: HWND) {
             "gatewaycredentialssource" => gcs = n,
             "promptcredentialonce" => share = n == 1,
             "gatewayaccesstoken" => tok = v.trim().to_string(),
+            "server port" => port = n,
+            "audiocapturemode" => set_check(h, ID_MIC, n == 1),
+            "redirectwebauthn" => set_check(h, ID_WEBAUTHN, n == 1),
+            "connection type" => ct = n,
+            "networkautodetect" => auto = n,
+            "administrative session" => admin = n == 1,
+            "disable wallpaper" => set_check(h, ID_F0, n == 0),
+            "allow font smoothing" => set_check(h, ID_F0 + 1, n == 1),
+            "allow desktop composition" => set_check(h, ID_F0 + 2, n == 1),
+            "disable full window drag" => set_check(h, ID_F0 + 3, n == 0),
+            "disable menu anims" => set_check(h, ID_F0 + 4, n == 0),
+            "disable themes" => set_check(h, ID_F0 + 5, n == 0),
             "redirectclipboard" => set_check(h, ID_CLIP, n == 1),
             "redirectprinters" => set_check(h, ID_PRINT, n == 1),
             "redirectsmartcards" => set_check(h, ID_SMART, n == 1),
@@ -585,29 +745,50 @@ unsafe fn rdp_load(h: HWND) {
         }
     }
     let idx = if full { 8 } else { RES.iter().position(|r| r.0 == dw && r.1 == dh).unwrap_or(2) as isize };
-    SendMessageW(ctl(h, ID_SLIDER), 0x405, Some(WPARAM(1)), Some(LPARAM(idx)));
-    update_size_lbl(h);
+    set_slider(h, idx as i32);
+    if auto == 1 { set_csel(h, ID_PERF, 0); }
+    else if let Some(i) = NETTYPE.iter().position(|c| *c == ct) { set_csel(h, ID_PERF, i as i32); }
+    let server = text(h, ID_SERVER).trim().to_string();
+    if port > 0 && port != 3389 && !server.is_empty() && split_port(&server).1.is_none() {
+        let v = if server.contains(':') { format!("[{server}]:{port}") } else { format!("{server}:{port}") };
+        set_text(h, ID_SERVER, &v);
+    }
     let mode = if gum == 4 || gum == 0 { 2 } else if !gh.is_empty() { 1 } else if gum >= 1 { 0 } else { 2 };
     let logon = if !tok.is_empty() || gcs == 5 { 3 } else { match gcs { 0 => 1, 1 => 2, _ => 0 } };
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.gw = GwCfg { mode, host: gh.clone(), logon, bypass: gum == 2, token: tok.clone(), share };
         s.cur_file = Some(p);
+        s.admin = admin;
+        s.no_persist = true;
     });
+    update_cred_btns(h);
     set_status(h, "Loaded");
+    true
+}
+// "host:port", "[v6]:port", bare v6 or host
+fn split_port(server: &str) -> (String, Option<u16>) {
+    let s = server.trim();
+    if let Some(r) = s.strip_prefix('[') {
+        if let Some((h, rest)) = r.split_once(']') {
+            return (h.to_string(), rest.strip_prefix(':').and_then(|p| p.parse().ok()));
+        }
+    }
+    if s.matches(':').count() == 1 {
+        if let Some((h, p)) = s.split_once(':') {
+            if let Ok(p) = p.parse() { return (h.to_string(), Some(p)); }
+        }
+    }
+    (s.to_string(), None)
 }
 // Credential Manager entry like mstsc "Remember me": TERMSRV/<host>
-fn cred_target(server: &str) -> String {
-    let h = server.trim();
-    let h = if h.matches(':').count() == 1 { h.split(':').next().unwrap_or(h) } else { h };
-    format!("TERMSRV/{}", h)
-}
+fn cred_target(server: &str) -> String { format!("TERMSRV/{}", split_port(server).0) }
 unsafe fn save_cred(server: &str, user: &str, pw: &str) -> bool {
     let target = wide(&cred_target(server));
     let mut u = wide(user);
     let blob: Vec<u8> = pw.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let cred = CREDENTIALW {
-        Type: CRED_TYPE_DOMAIN_PASSWORD,
+        Type: CRED_TYPE_GENERIC, // same as cmdkey /generic:TERMSRV/host; domain type can't be read back
         TargetName: PWSTR(target.as_ptr() as *mut u16),
         CredentialBlobSize: blob.len() as u32,
         CredentialBlob: blob.as_ptr() as *mut u8,
@@ -615,15 +796,88 @@ unsafe fn save_cred(server: &str, user: &str, pw: &str) -> bool {
         UserName: PWSTR(u.as_mut_ptr()),
         ..Default::default()
     };
-    CredWriteW(&cred, 0).is_ok()
+    let ok = CredWriteW(&cred, 0).is_ok();
+    // drop the old-format entry so only one remains
+    if ok { let _ = CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_DOMAIN_PASSWORD, Some(0)); }
+    ok
 }
-unsafe fn saved_cred_exists(server: &str) -> bool {
+const CRED_TYPES: [CRED_TYPE; 2] = [CRED_TYPE_GENERIC, CRED_TYPE_DOMAIN_PASSWORD];
+// (user, password) of the saved entry. Password is None for domain-type entries (not readable).
+unsafe fn read_cred(server: &str) -> Option<(String, Option<String>)> {
+    if server.trim().is_empty() { return None; }
     let t = wide(&cred_target(server));
-    let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-    if CredReadW(PCWSTR(t.as_ptr()), CRED_TYPE_DOMAIN_PASSWORD, Some(0), &mut p).is_ok() {
-        CredFree(p as *const c_void);
-        true
-    } else { false }
+    for ty in CRED_TYPES {
+        let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+        if CredReadW(PCWSTR(t.as_ptr()), ty, Some(0), &mut p).is_ok() {
+            let c = &*p;
+            let u = if c.UserName.is_null() { String::new() } else { c.UserName.to_string().unwrap_or_default() };
+            let pw = if ty == CRED_TYPE_GENERIC && !c.CredentialBlob.is_null() && c.CredentialBlobSize >= 2 {
+                let b = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+                let w: Vec<u16> = b.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
+                Some(String::from_utf16_lossy(&w))
+            } else { None };
+            CredFree(p as *const c_void);
+            return Some((u, pw));
+        }
+    }
+    None
+}
+fn user_matches(typed: &str, saved: &str) -> bool { typed.is_empty() || typed.eq_ignore_ascii_case(saved) }
+unsafe fn saved_cred_exists(server: &str) -> bool { read_cred(server).is_some() }
+// Edit/Delete state, masked placeholder and hint, so a blank password box doesn't look unsaved
+unsafe fn update_cred_btns(h: HWND) {
+    let cred = read_cred(&text(h, ID_SERVER));
+    let _ = EnableWindow(ctl(h, ID_CREDEDIT), cred.is_some());
+    let _ = EnableWindow(ctl(h, ID_CREDDEL), cred.is_some());
+    let typed = text(h, ID_USER);
+    let (cue, hint) = match &cred {
+        Some((u, Some(_))) if user_matches(&typed, u) => ("\u{25CF}".repeat(8), "Password is saved. Leave blank to use it.".to_string()),
+        Some((u, Some(_))) => (String::new(), format!("Saved password belongs to {u}.")),
+        Some((_, None)) => ("\u{25CF}".repeat(8), "Saved in old format. Use Edit... to re-save.".to_string()),
+        None => (String::new(), String::new()),
+    };
+    let w = wide(&cue);
+    SendMessageW(ctl(h, ID_PASS), EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(w.as_ptr() as isize)));
+    set_text(h, ID_CREDLBL, &hint);
+}
+unsafe fn delete_cred(h: HWND) {
+    let server = text(h, ID_SERVER);
+    let msg = HSTRING::from(format!("Delete saved credentials for {}?", server.trim()));
+    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    let t = wide(&cred_target(&server));
+    let mut any = false;
+    for ty in CRED_TYPES { any |= CredDeleteW(PCWSTR(t.as_ptr()), ty, Some(0)).is_ok(); }
+    set_status(h, if any { "Saved credentials deleted" } else { "Delete failed" });
+    update_cred_btns(h);
+}
+unsafe fn edit_cred(h: HWND) {
+    let server = text(h, ID_SERVER);
+    let Some(old) = read_cred(&server).map(|c| c.0) else { return };
+    let mut user = [0u16; 514];
+    let mut pass = [0u16; 257];
+    for (d, c) in user.iter_mut().zip(old.encode_utf16().take(513)) { *d = c; }
+    let msg = wide(&format!("Enter new credentials for {}", server.trim()));
+    let info = CREDUI_INFOW {
+        cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
+        hwndParent: h,
+        pszMessageText: PCWSTR(msg.as_ptr()),
+        pszCaptionText: w!("Edit saved credentials"),
+        ..Default::default()
+    };
+    let target = wide(&cred_target(&server));
+    let mut save = BOOL(0);
+    let r = CredUIPromptForCredentialsW(Some(&info), PCWSTR(target.as_ptr()), None, 0, &mut user, &mut pass,
+        Some(&mut save), CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST);
+    if r.0 != 0 { return; } // cancelled
+    let s = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]);
+    let (u, mut p) = (s(&user), s(&pass));
+    pass.fill(0);
+    if u.is_empty() || p.is_empty() { set_status(h, "User name and password required"); return; }
+    let ok = save_cred(&server, &u, &p);
+    p.clear();
+    if ok { set_text(h, ID_USER, &u); }
+    set_status(h, if ok { "Saved credentials updated" } else { "Could not save credentials" });
+    update_cred_btns(h);
 }
 
 // DPAPI-encrypt password for "password 51:b:" (current-user scope), hex-encoded
@@ -673,6 +927,13 @@ unsafe fn build_rdp(h: HWND, launch: bool) -> String {
         checked(h, ID_PRINT) as i32, checked(h, ID_CLIP) as i32, checked(h, ID_SMART) as i32);
     o += &format!("drivestoredirect:s:{}\n", if checked(h, ID_DRIVES) { "*" } else { "" });
     o += &format!("bitmapcachepersistenable:i:{}\nautoreconnection enabled:i:{}\n", checked(h, ID_BMP) as i32, checked(h, ID_RECON) as i32);
+    let perf = csel(h, ID_PERF).clamp(0, 6) as usize;
+    let f = |k: isize| checked(h, ID_F0 + k) as i32;
+    o += &format!("connection type:i:{}\nnetworkautodetect:i:{}\nbandwidthautodetect:i:1\n", NETTYPE[perf], (perf == 0) as i32);
+    o += &format!("disable wallpaper:i:{}\nallow font smoothing:i:{}\nallow desktop composition:i:{}\n", 1 - f(0), f(1), f(2));
+    o += &format!("disable full window drag:i:{}\ndisable menu anims:i:{}\ndisable themes:i:{}\n", 1 - f(3), 1 - f(4), 1 - f(5));
+    o += &format!("audiocapturemode:i:{}\nredirectwebauthn:i:{}\n", checked(h, ID_MIC) as i32, checked(h, ID_WEBAUTHN) as i32);
+    o += &format!("dynamic resolution:i:1\nadministrative session:i:{}\n", ST.with(|s| s.borrow().admin) as i32);
     o += &format!("authentication level:i:{}\nenablecredsspsupport:i:1\nprompt for credentials:i:{}\n", csel(h, ID_AUTH).max(0), if has_pw || saved { 0 } else { 1 });
     let tokmode = gw.mode == 1 && gw.logon == 3;
     let usage = match gw.mode { 1 => if gw.bypass && !tokmode { 2 } else { 1 }, 0 => 3, _ => 4 };
@@ -697,24 +958,30 @@ unsafe fn rdp_save(h: HWND, as_new: bool) {
         (false, Some(p)) => p,
         _ => match file_dialog(h, true) { Some(p) => p, None => return },
     };
-    let ok = std::fs::write(&path, build_rdp(h, false)).is_ok();
+    let mut out = build_rdp(h, false);
+    if let Some(old) = ST.with(|s| s.borrow().cur_file.clone()).and_then(|p| rdp_read(&p)) { out = rdp_merge(&out, &old); }
+    let ok = rdp_write(std::path::Path::new(&path), &out).is_ok();
     if ok { ST.with(|s| s.borrow_mut().cur_file = Some(path)); }
     set_status(h, if ok { "Saved" } else { "Save failed" });
 }
 
 // token mode: mstscax has no token support -> real mstsc.exe with temp .rdp
 unsafe fn launch_mstsc(h: HWND) {
-    let p = std::env::temp_dir().join(format!("rusty-mstsc-{}.rdp", std::process::id()));
-    if std::fs::write(&p, build_rdp(h, true)).is_err() { set_status(h, "Cannot write temp .rdp"); return; }
+    let n = ST.with(|s| { let mut s = s.borrow_mut(); s.next_id += 1; s.next_id });
+    let p = std::env::temp_dir().join(format!("rusty-mstsc-{}-{n}.rdp", std::process::id()));
+    if rdp_write(&p, &build_rdp(h, true)).is_err() { set_status(h, "Cannot write temp .rdp"); return; }
+    ST.with(|s| s.borrow_mut().temps.push((p.clone(), std::time::Instant::now())));
     // optional: sign temp .rdp so mstsc skips "Unknown publisher" dialog (config.txt: sign=<SHA256 thumbprint>)
     let sign = ST.with(|s| s.borrow().sign.clone());
     if !sign.is_empty() {
-        use std::os::windows::process::CommandExt;
-        let r = std::process::Command::new("rdpsign.exe").arg("/sha256").arg(&sign).arg(&p)
+        let r = std::process::Command::new(sys_exe("rdpsign.exe")).arg("/sha256").arg(&sign).arg(&p)
             .creation_flags(0x0800_0000).status();
         if !matches!(r, Ok(st) if st.success()) { set_status(h, "rdpsign failed; launching unsigned"); }
     }
-    match std::process::Command::new("mstsc.exe").arg(&p).spawn() {
+    let mut cmd = std::process::Command::new(sys_exe("mstsc.exe"));
+    cmd.arg(&p);
+    if ST.with(|s| s.borrow().admin) { cmd.arg("/admin"); }
+    match cmd.spawn() {
         Ok(_) => set_status(h, "Launched mstsc.exe (token mode)"),
         Err(e) => set_status(h, &format!("mstsc.exe failed: {e}")),
     }
@@ -722,6 +989,24 @@ unsafe fn launch_mstsc(h: HWND) {
         std::thread::sleep(std::time::Duration::from_secs(20));
         let _ = std::fs::remove_file(p);
     });
+}
+// on exit: remove temp files that the 20 s timer has not reached (mstsc gets 5 s to read)
+fn cleanup_temps() {
+    for (p, t) in ST.with(|s| std::mem::take(&mut s.borrow_mut().temps)) {
+        if !p.exists() { continue; }
+        std::thread::sleep(std::time::Duration::from_secs(5).saturating_sub(t.elapsed()));
+        let _ = std::fs::remove_file(p);
+    }
+}
+// after a crash / kill: remove old temp .rdp files
+fn sweep_temps() {
+    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in dir.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let old = e.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 60);
+        if old && n.starts_with("rusty-mstsc-") && n.ends_with(".rdp") { let _ = std::fs::remove_file(e.path()); }
+    }
 }
 
 
@@ -795,14 +1080,14 @@ unsafe fn gw_dialog(main: HWND) {
     };
     RegisterClassW(&wc); // 2nd call fails harmlessly
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT { left: 0, top: 0, right: 407, bottom: 494 };
+    let mut rc = RECT { left: 0, top: 0, right: sc(407), bottom: sc(494) };
     let _ = AdjustWindowRect(&mut rc, style, false);
     let mut mr = RECT::default();
     let _ = GetWindowRect(main, &mut mr);
     let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmGwDlg"), w!("RD Gateway Server Settings"), style,
-        mr.left + 20, mr.top + 20, rc.right - rc.left, rc.bottom - rc.top, Some(main), None, Some(hi.into()), None).unwrap();
+        mr.left + sc(20), mr.top + sc(20), rc.right - rc.left, rc.bottom - rc.top, Some(main), None, Some(hi.into()), None).unwrap();
 
-    let (f1, f2) = ST.with(|s| s.borrow().fonts);
+    let (f1, f2, _) = ST.with(|s| s.borrow().fonts);
     let a = mk(d, "STATIC", "Remote Desktop", 0, 20, 10, 370, 24, ID_H1);
     let b = mk(d, "STATIC", "rusty-mstsc", 0, 20, 34, 370, 40, ID_H2);
     SendMessageW(a, WM_SETFONT, Some(WPARAM(f1.0 as usize)), Some(LPARAM(1)));
@@ -847,6 +1132,7 @@ unsafe fn gw_dialog(main: HWND) {
     GWD_DONE.with(|c| c.set(false));
     let mut msg = MSG::default();
     while !GWD_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
+        if select_all_key(&msg) { continue; }
         if !IsDialogMessageW(d, &msg).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -865,7 +1151,7 @@ use std::sync::Mutex;
 static UPD: Mutex<Option<(String, String, String)>> = Mutex::new(None); // version, exe url, sha url
 
 fn curl_run(args: &[&str]) -> Option<std::process::Output> {
-    let o = std::process::Command::new("curl.exe").args(["-sSfL", "--max-time", "120", "-H", "User-Agent: rusty-mstsc"])
+    let o = std::process::Command::new(sys_exe("curl.exe")).args(["-sSfL", "--max-time", "120", "-H", "User-Agent: rusty-mstsc"])
         .args(args).creation_flags(0x0800_0000).output().ok()?;
     if o.status.success() { Some(o) } else { None }
 }
@@ -902,8 +1188,9 @@ fn check_update(hwnd: isize, src: String) {
     if !is_newer(&ver, env!("CARGO_PKG_VERSION")) { return; }
     let urls = json_strs(&body, "browser_download_url");
     let Some(exe) = urls.iter().find(|u| u.to_lowercase().ends_with(".exe")).cloned() else { return };
-    let sha = urls.iter().find(|u| u.to_lowercase().ends_with(".sha256")).cloned().unwrap_or_default();
-    if !exe.starts_with("https://") { return; }
+    // checksum mandatory
+    let Some(sha) = urls.iter().find(|u| u.to_lowercase().ends_with(".sha256")).cloned() else { return };
+    if !exe.starts_with("https://") || !sha.starts_with("https://") { return; }
     *UPD.lock().unwrap() = Some((ver, exe, sha));
     unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_UPDATE_AVAIL, WPARAM(0), LPARAM(0)); }
 }
@@ -913,14 +1200,12 @@ fn download_update(hwnd: isize, exe: String, sha: String) {
         let tmp = std::env::temp_dir().join("rusty-mstsc-update.exe");
         let _ = std::fs::remove_file(&tmp);
         curl_run(&["-o", tmp.to_str()?, &exe])?;
-        if !sha.is_empty() {
-            let want: String = curl_text(&sha)?.split_whitespace().next()?.to_lowercase();
-            let o = std::process::Command::new("certutil.exe").args(["-hashfile", tmp.to_str()?, "SHA256"])
-                .creation_flags(0x0800_0000).output().ok()?;
-            let out = String::from_utf8_lossy(&o.stdout).into_owned();
-            let got: String = out.lines().nth(1)?.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-            if got != want { let _ = std::fs::remove_file(&tmp); return None; }
-        }
+        let want: String = curl_text(&sha)?.split_whitespace().next()?.to_lowercase();
+        let o = std::process::Command::new(sys_exe("certutil.exe")).args(["-hashfile", tmp.to_str()?, "SHA256"])
+            .creation_flags(0x0800_0000).output().ok()?;
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let got: String = out.lines().nth(1)?.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        if got != want { let _ = std::fs::remove_file(&tmp); return None; }
         Some(())
     })().is_some();
     unsafe {
@@ -930,6 +1215,8 @@ fn download_update(hwnd: isize, exe: String, sha: String) {
 
 // swap running exe (rename is allowed while running), start new one, quit
 unsafe fn apply_update(h: HWND) {
+    if !confirm_exit(h) { set_status(h, "Update postponed"); return; }
+    persist(h);
     let tmp = std::env::temp_dir().join("rusty-mstsc-update.exe");
     let Ok(cur) = std::env::current_exe() else { set_status(h, "Update failed"); return };
     let old = std::path::PathBuf::from(format!("{}.old", cur.display()));
@@ -964,22 +1251,58 @@ unsafe extern "system" fn sess_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let (cw, ch) = ((l.0 & 0xffff) as i32, ((l.0 >> 16) & 0xffff) as i32);
                 let _ = MoveWindow(c, 0, 0, cw, ch, true);
             }
+            // debounce: fires once dragging pauses
+            if w.0 != SIZE_MINIMIZED as usize { SetTimer(Some(h), TIMER_RESIZE, 600, None); }
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER_RESIZE => {
+            let _ = KillTimer(Some(h), TIMER_RESIZE);
+            resize_session(h);
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            if let Ok(c) = GetWindow(h, GW_CHILD) { let _ = SetFocus(Some(c)); }
             LRESULT(0)
         }
         WM_CLOSE => {
             let main = ST.with(|s| s.borrow().main);
-            let _ = PostMessageW(Some(main), WM_SESS_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(main), WM_SESS_CLOSE, WPARAM(h.0 as usize), LPARAM(0));
             LRESULT(0)
         }
         _ => DefWindowProcW(h, m, w, l),
     }
 }
 
+// ask the server to change resolution (IMsRdpClient9, server 8.1+). SmartSizing covers failures.
+unsafe fn resize_session(win: HWND) {
+    let Some((id, rdp, last, retries)) = ST.with(|s| s.borrow().sessions.iter()
+        .find(|x| x.win == win && x.dynres).map(|x| (x.id, x.rdp.clone(), x.last, x.retries))) else { return };
+    if IsIconic(win).as_bool() || rdp.get_i32("Connected") != 1 { return; }
+    let mut rc = RECT::default();
+    if rdp.get_i32("FullScreen") != 0 {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { return; }
+        rc = mi.rcMonitor;
+    } else if GetClientRect(win, &mut rc).is_err() { return; }
+    let w = (rc.right - rc.left).clamp(200, 8192) & !1;
+    let h = (rc.bottom - rc.top).clamp(200, 8192);
+    if (w, h) == last { return; }
+    let scale = (dpi() * 100 / 96).clamp(100, 500);
+    // width, height, physical w/h (0 = unknown), orientation, desktop scale, device scale
+    let mut args = [w.to_v(), h.to_v(), 0.to_v(), 0.to_v(), 0.to_v(), scale.to_v(), 100.to_v()];
+    let ok = rdp.invoke("UpdateSessionDisplaySettings", DISPATCH_METHOD, &mut args).is_ok();
+    ST.with(|s| if let Some(x) = s.borrow_mut().sessions.iter_mut().find(|x| x.id == id) {
+        if ok { x.last = (w, h); x.retries = 0; } else { x.retries = x.retries.saturating_add(1); }
+    });
+    // display channel may not be ready right after logon
+    if !ok && retries < 5 { SetTimer(Some(win), TIMER_RESIZE, 1500, None); }
+}
+
 type AxInit = unsafe extern "system" fn() -> BOOL;
 type AxGet = unsafe extern "system" fn(HWND, *mut *mut c_void) -> HRESULT;
 
 unsafe fn make_host(parent: HWND) -> Option<(HWND, Disp)> {
-    let atl = LoadLibraryW(w!("atl.dll")).ok()?;
+    let atl = LoadLibraryExW(w!("atl.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
     let init: AxInit = std::mem::transmute(GetProcAddress(atl, s!("AtlAxWinInit"))?);
     let get: AxGet = std::mem::transmute(GetProcAddress(atl, s!("AtlAxGetControl"))?);
     let _ = init();
@@ -1014,25 +1337,29 @@ unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str) {
 }
 
 unsafe fn connect(h: HWND) {
-    disconnect(h);
     let server = text(h, ID_SERVER).trim().to_string();
     if server.is_empty() { set_status(h, "Enter computer name"); return; }
+    let (host, port) = split_port(&server);
     let gw = ST.with(|s| s.borrow().gw.clone());
+    let admin = ST.with(|s| s.borrow().admin);
     if gw.mode == 1 && gw.host.trim().is_empty() { set_status(h, "Advanced > Settings: enter RD Gateway server name"); return; }
     if gw.mode == 1 && gw.logon == 3 && gw.token.trim().is_empty() { set_status(h, "Advanced > Settings: enter Gateway Access Token"); return; }
     if checked(h, ID_SAVECRED) {
         let (u, pw) = (text(h, ID_USER), text(h, ID_PASS));
         if !u.is_empty() && !pw.is_empty() && !save_cred(&server, &u, &pw) { set_status(h, "Could not save credentials"); }
     }
+    persist(h);
     if gw.mode == 1 && gw.logon == 3 {
         // Gateway Access Token: mstscax has no token support -> real mstsc.exe via temp .rdp
         let user = text(h, ID_USER);
         remember(h, &server, &user, gw.host.trim());
+        update_cred_btns(h);
         launch_mstsc(h);
         return;
     }
     let i = slider(h) as usize;
     let full = i >= 8;
+    let multimon = checked(h, ID_MON);
     let (dw, dh) = if full { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } else { RES[i] };
 
     // session window
@@ -1048,32 +1375,45 @@ unsafe fn connect(h: HWND) {
         set_status(h, "mstscax/atl not available");
         return;
     };
-    let user = text(h, ID_USER);
+    let mut user = text(h, ID_USER);
+    let mut pass = text(h, ID_PASS);
+    // blank password: use the saved one if it belongs to this user
+    if pass.is_empty() {
+        if let Some((u, Some(p))) = read_cred(&server) {
+            if user_matches(&user, &u) { if user.is_empty() { user = u; } pass = p; }
+        }
+    }
+    let mut failed: Vec<&'static str> = vec![];
 
-    rdp.put("Server", BSTR::from(server.as_str()));
-    if !user.is_empty() { rdp.put("UserName", BSTR::from(user.as_str())); }
-    rdp.put("DesktopWidth", dw);
-    rdp.put("DesktopHeight", dh);
-    rdp.put("ColorDepth", BPP[csel(h, ID_COLOR).clamp(0, 3) as usize]);
-    let pass = text(h, ID_PASS);
-    if !pass.is_empty() && !rdp.set_password(&pass) { set_status(h, "Could not set password (will prompt)"); }
+    rdp.set("Server", BSTR::from(host.as_str()), &mut failed);
+    if !user.is_empty() { rdp.set("UserName", BSTR::from(user.as_str()), &mut failed); }
+    rdp.set("DesktopWidth", dw, &mut failed);
+    rdp.set("DesktopHeight", dh, &mut failed);
+    rdp.set("ColorDepth", BPP[csel(h, ID_COLOR).clamp(0, 3) as usize], &mut failed);
+    if !pass.is_empty() && !rdp.set_password(&pass) { failed.push("password"); }
 
-    if let Some(a) = rdp.child("AdvancedSettings") {
-        a.put("EnableCredSspSupport", true);
-        a.put("SmartSizing", true);
-        a.put("PublicMode", false);
-        a.put("AuthenticationLevel", csel(h, ID_AUTH).max(0));
-        a.put("RedirectClipboard", checked(h, ID_CLIP));
-        a.put("RedirectDrives", checked(h, ID_DRIVES));
-        a.put("RedirectPrinters", checked(h, ID_PRINT));
-        a.put("RedirectSmartCards", checked(h, ID_SMART));
-        a.put("AudioRedirectionMode", csel(h, ID_AUDIO).max(0));
-        a.put("KeyboardHookMode", csel(h, ID_KEYB).max(0));
-        a.put("UseMultimon", checked(h, ID_MON));
-        a.put("DisplayConnectionBar", checked(h, ID_BAR));
-        a.put("BitmapPeristence", checked(h, ID_BMP)); // sic: API typo
-        a.put("EnableAutoReconnect", checked(h, ID_RECON));
-        a.put("NetworkConnectionType", NETTYPE[csel(h, ID_PERF).clamp(0, 6) as usize]);
+    if let Some(a) = rdp.newest("AdvancedSettings", 9) {
+        if let Some(p) = port { a.set("RDPPort", p as i32, &mut failed); }
+        if admin { a.set("ConnectToAdministerServer", true, &mut failed); }
+        a.set("EnableCredSspSupport", true, &mut failed);
+        a.set("SmartSizing", true, &mut failed);
+        a.set("PublicMode", false, &mut failed);
+        a.set("AuthenticationLevel", csel(h, ID_AUTH).max(0), &mut failed);
+        a.set("AudioCaptureRedirectionMode", checked(h, ID_MIC), &mut failed);
+        // WebAuthn: no control property; mstsc loads the in-box plugin by path
+        if checked(h, ID_WEBAUTHN) {
+            let dll = sys_exe("webauthn.dll");
+            if dll.exists() { a.set("PluginDlls", BSTR::from(dll.to_string_lossy().as_ref()), &mut failed); }
+            else { failed.push("WebAuthn (webauthn.dll missing)"); }
+        }
+        a.set("RedirectClipboard", checked(h, ID_CLIP), &mut failed);
+        a.set("RedirectDrives", checked(h, ID_DRIVES), &mut failed);
+        a.set("RedirectPrinters", checked(h, ID_PRINT), &mut failed);
+        a.set("RedirectSmartCards", checked(h, ID_SMART), &mut failed);
+        a.set("DisplayConnectionBar", checked(h, ID_BAR), &mut failed);
+        a.set("BitmapPeristence", checked(h, ID_BMP) as i32, &mut failed); // sic: API typo
+        a.set("EnableAutoReconnect", checked(h, ID_RECON), &mut failed);
+        a.set("NetworkConnectionType", NETTYPE[csel(h, ID_PERF).clamp(0, 6) as usize], &mut failed);
         // performance flags: bit set = feature DISABLED, except font smoothing 0x80 / composition 0x100 = enabled
         let mut f = 0i32;
         if !checked(h, ID_F0) { f |= 0x1; }
@@ -1082,73 +1422,165 @@ unsafe fn connect(h: HWND) {
         if !checked(h, ID_F0 + 5) { f |= 0x8; }
         if checked(h, ID_F0 + 1) { f |= 0x80; }
         if checked(h, ID_F0 + 2) { f |= 0x100; }
-        a.put("PerformanceFlags", f);
-    }
-    if full { rdp.put("FullScreen", true); }
+        a.set("PerformanceFlags", f, &mut failed);
+    } else { failed.push("AdvancedSettings"); }
+    if let Some(sec) = rdp.newest("SecuredSettings", 3) {
+        sec.set("AudioRedirectionMode", csel(h, ID_AUDIO).max(0), &mut failed);
+        sec.set("KeyboardHookMode", csel(h, ID_KEYB).max(0), &mut failed);
+    } else { failed.push("SecuredSettings"); }
+    if multimon && !rdp.set_multimon(true) { failed.push("UseMultimon"); }
+    if full { rdp.set("FullScreen", true, &mut failed); }
 
     // RD Gateway
     if gw.mode != 2 {
-        if let Some(t) = rdp.child("TransportSettings") {
+        if let Some(t) = rdp.newest("TransportSettings", 4) {
             if gw.mode == 0 {
-                t.put("GatewayProfileUsageMethod", 0i32);
+                t.set("GatewayProfileUsageMethod", 0i32, &mut failed);
             } else {
-                t.put("GatewayUsageMethod", if gw.bypass { 2i32 } else { 1i32 });
-                t.put("GatewayProfileUsageMethod", 1i32);
-                t.put("GatewayHostname", BSTR::from(gw.host.trim()));
+                t.set("GatewayUsageMethod", if gw.bypass { 2i32 } else { 1i32 }, &mut failed);
+                t.set("GatewayProfileUsageMethod", 1i32, &mut failed);
+                t.set("GatewayHostname", BSTR::from(gw.host.trim()), &mut failed);
             }
-            t.put("GatewayCredsSource", CREDSRC[gw.logon.clamp(0, 3) as usize]);
-            t.put("GatewayCredSharing", gw.share as i32);
+            t.set("GatewayCredsSource", CREDSRC[gw.logon.clamp(0, 3) as usize], &mut failed);
+            if gw.share { t.set("GatewayCredSharing", 1i32, &mut failed); }
+        } else {
+            let _ = DestroyWindow(sess);
+            set_status(h, "RD Gateway not supported by this control");
+            return;
         }
     }
     // event sink
+    let id = ST.with(|s| { let mut s = s.borrow_mut(); s.next_id += 1; s.next_id });
     let mut cp_out = None;
     let mut cookie = 0u32;
-    let sink: IDispatch = Sink { hwnd: h.0 as isize }.into();
+    let sink: IDispatch = Sink { hwnd: h.0 as isize, sid: id }.into();
     if let Ok(cpc) = rdp.0.cast::<IConnectionPointContainer>() {
         if let Ok(cp) = cpc.FindConnectionPoint(&GUID::from_u128(IID_EVENTS)) {
             let unk: IUnknown = sink.cast().unwrap();
             if let Ok(c) = cp.Advise(&unk) { cookie = c; cp_out = Some(cp); }
         }
     }
-    ST.with(|s| { let mut s = s.borrow_mut(); s.sess = sess; s.rdp = Some(rdp.clone()); s.cp = cp_out; s.cookie = cookie; });
+    ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
+        server: server.clone(), dynres: !multimon, last: (0, 0), retries: 0 }));
     remember(h, &server, &user, if gw.mode == 1 { gw.host.trim() } else { "" });
+    update_cred_btns(h);
     match rdp.call("Connect") {
         Ok(_) => {
             let _ = ShowWindow(sess, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
-            let _ = ShowWindow(h, SW_HIDE);
+            let _ = ShowWindow(h, SW_MINIMIZE); // restore it from the taskbar to open another session
+            let msg = if failed.is_empty() { format!("Connecting to {server}") } else { format!("Not applied: {}", failed.join(", ")) };
+            set_status(h, &msg);
         }
-        Err(e) => { disconnect(h); set_status(h, &format!("Connect failed: {e}")); }
+        Err(e) => { disconnect(h, id); set_status(h, &format!("Connect failed: {e}")); }
     }
 }
 
-unsafe fn disconnect(h: HWND) {
-    let (sess, rdp, cp, ck) = ST.with(|s| {
-        let mut s = s.borrow_mut();
-        (std::mem::take(&mut s.sess), s.rdp.take(), s.cp.take(), s.cookie)
-    });
-    if let Some(cp) = cp { let _ = cp.Unadvise(ck); }
-    if let Some(r) = rdp { if r.get_i32("Connected") != 0 { let _ = r.call("Disconnect"); } }
-    if !sess.0.is_null() { let _ = DestroyWindow(sess); }
-    let _ = ShowWindow(h, SW_SHOW);
+unsafe fn show_main(h: HWND) {
+    let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+    let _ = SetForegroundWindow(h);
 }
 
-unsafe fn on_event(h: HWND, id: i32, arg: i32) {
-    if ST.with(|s| s.borrow().rdp.is_none()) { return; }
-    match id {
-        4 => { disconnect(h); set_status(h, &format!("Disconnected: {}", reason_text(arg))); }
-        10 => { disconnect(h); set_status(h, &format!("Fatal error: {}", arg)); }
+unsafe fn disconnect(h: HWND, id: u32) {
+    // remove first: calls below can re-enter the message loop
+    let Some((x, none_left)) = ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let i = s.sessions.iter().position(|x| x.id == id)?;
+        let x = s.sessions.remove(i);
+        Some((x, s.sessions.is_empty()))
+    }) else { return };
+    if let Some(cp) = &x.cp { let _ = cp.Unadvise(x.cookie); }
+    if x.rdp.get_i32("Connected") != 0 { let _ = x.rdp.call("Disconnect"); }
+    let _ = DestroyWindow(x.win);
+    if none_left { show_main(h); }
+}
+unsafe fn disconnect_all(h: HWND) {
+    for id in ST.with(|s| s.borrow().sessions.iter().map(|x| x.id).collect::<Vec<_>>()) { disconnect(h, id); }
+}
+// session window close button
+unsafe fn close_session(h: HWND, win: HWND) {
+    let Some((id, rdp, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.win == win)
+        .map(|x| (x.id, x.rdp.clone(), x.server.clone()))) else { return };
+    if rdp.get_i32("Connected") == 1 {
+        let msg = HSTRING::from(format!("Disconnect from {server}?\n\nPrograms keep running on the remote computer."));
+        if MessageBoxW(Some(win), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return; }
+    }
+    disconnect(h, id);
+    set_status(h, "Idle");
+}
+// true = OK to close the application
+unsafe fn confirm_exit(h: HWND) -> bool {
+    let n = ST.with(|s| s.borrow().sessions.len());
+    if n == 0 { return true; }
+    show_main(h); // box must be visible even if launcher is minimized
+    let msg = HSTRING::from(format!("{n} active session(s). Disconnect all and close?"));
+    MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK
+}
+
+unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
+    let Some((win, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == sid)
+        .map(|x| (x.win, x.server.clone()))) else { return };
+    match ev {
+        // 3 LoginComplete, 5 EnterFullScreen, 6 LeaveFullScreen
+        3 | 5 | 6 => { SetTimer(Some(win), TIMER_RESIZE, 600, None); }
+        4 | 10 => {
+            disconnect(h, sid);
+            let msg = if ev == 4 { format!("Disconnected: {}", reason_text(arg)) } else { format!("Fatal error: {arg}") };
+            set_status(h, &msg);
+            // main window may be minimized behind other sessions: show errors
+            if ev == 10 || arg > 3 {
+                show_main(h);
+                MessageBoxW(Some(h), &HSTRING::from(format!("{server}\n\n{msg}")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
+            }
+        }
         _ => {}
     }
+}
+
+// ================= command line: [file.rdp] [/v:host[:port]] [/f] [/admin] =================
+unsafe fn apply_cli(h: HWND) {
+    let (mut file, mut server, mut full, mut admin) = (None, None, false, false);
+    for a in std::env::args().skip(1) {
+        let l = a.to_ascii_lowercase();
+        if l.starts_with("/v:") { server = Some(a[3..].to_string()); }
+        else if l == "/f" { full = true; }
+        else if l == "/admin" { admin = true; }
+        else if !a.starts_with('/') { file = Some(a); }
+    }
+    let mut go = false;
+    if let Some(f) = file {
+        if !rdp_load_path(h, f) { return; }
+        go = true;
+    }
+    if let Some(v) = server {
+        if !go {
+            // known host: apply its history. Unknown host: keep the configured gateway.
+            match ST.with(|s| s.borrow().hist.iter().find(|x| x.server.eq_ignore_ascii_case(&v)).cloned()) {
+                Some(e) => apply_hist(h, &e),
+                None => set_text(h, ID_USER, ""),
+            }
+        }
+        set_text(h, ID_SERVER, &v);
+        set_text(h, ID_PASS, "");
+        update_cred_btns(h);
+        go = true;
+    }
+    if full { set_slider(h, 8); ST.with(|s| s.borrow_mut().no_persist = true); }
+    if admin { ST.with(|s| s.borrow_mut().admin = true); }
+    if go { let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(ID_CONNECT as usize), LPARAM(0)); }
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_CREATE => { ST.with(|s| s.borrow_mut().main = h); create_controls(h); LRESULT(0) }
-        WM_RDP_EVENT => { on_event(h, w.0 as i32, l.0 as i32); LRESULT(0) }
+        WM_RDP_EVENT => { on_event(h, (w.0 >> 16) as u32, (w.0 & 0xffff) as i32, l.0 as i32); LRESULT(0) }
         WM_UPDATE_AVAIL => { on_update_avail(h); LRESULT(0) }
         WM_UPDATE_READY => { apply_update(h); LRESULT(0) }
         WM_UPDATE_FAIL => { set_status(h, "Update failed (download or checksum)"); LRESULT(0) }
-        WM_SESS_CLOSE => { disconnect(h); set_status(h, "Idle"); LRESULT(0) }
+        WM_SESS_CLOSE => { close_session(h, HWND(w.0 as *mut c_void)); LRESULT(0) }
+        WM_CLOSE => {
+            if confirm_exit(h) { persist(h); let _ = DestroyWindow(h); }
+            LRESULT(0)
+        }
         WM_CTLCOLORSTATIC => match hdr_color(w, l) { Some(r) => r, None => DefWindowProcW(h, m, w, l) },
         WM_NOTIFY => {
             // The tab control sends this when the user clicks a different tab
@@ -1163,14 +1595,20 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_COMMAND => {
             let (id, note) = ((w.0 & 0xffff) as isize, ((w.0 >> 16) & 0xffff) as u32);
             match id {
+                // Enter (IsDialogMessage sends IDOK = 1, which is also ID_SERVER; combo never notifies 0)
+                1 if note == 0 => connect(h),
                 ID_CONNECT => connect(h),
+                ID_CREDEDIT => edit_cred(h),
+                ID_CREDDEL => delete_cred(h),
                 ID_GWSET => gw_dialog(h),
                 ID_OPEN => rdp_load(h),
                 ID_SAVE => rdp_save(h, false),
                 ID_SAVEAS => rdp_save(h, true),
                 ID_PERF if note == 1 => apply_preset(h, csel(h, ID_PERF).max(0) as usize),
+                ID_USER if note == 0x300 => update_cred_btns(h), // EN_CHANGE
                 ID_SERVER => match note {
                     1 => hist_pick(h),  // CBN_SELCHANGE
+                    5 => update_cred_btns(h), // CBN_EDITCHANGE
                     _ => {}
                 },
 				ID_LINK => {
@@ -1181,7 +1619,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             LRESULT(0)
         }
-        WM_DESTROY => { disconnect(h); PostQuitMessage(0); LRESULT(0) }
+        WM_DESTROY => { disconnect_all(h); PostQuitMessage(0); LRESULT(0) }
         _ => DefWindowProcW(h, m, w, l),
     }
 }
@@ -1190,6 +1628,10 @@ fn main() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         cfg_load();
+        sweep_temps();
+        let dc = GetDC(None);
+        DPI.store(GetDeviceCaps(Some(dc), LOGPIXELSX).max(96), std::sync::atomic::Ordering::Relaxed);
+        ReleaseDC(None, dc);
         ST.with(|s| { let mut s = s.borrow_mut(); if s.update.is_empty() { s.update = DEFAULT_UPDATE_SRC.into(); } });
         let hi = GetModuleHandleW(None)?;
         let wc = WNDCLASSW {
@@ -1199,16 +1641,16 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let sc = WNDCLASSW {
+        let swc = WNDCLASSW {
             lpfnWndProc: Some(sess_proc), hInstance: hi.into(), lpszClassName: w!("RmSession"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
-        RegisterClassW(&sc);
+        RegisterClassW(&swc);
         // fixed-size dialog look, client 408x500
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rc = RECT { left: 0, top: 0, right: 408, bottom: 522 };
+        let mut rc = RECT { left: 0, top: 0, right: sc(408), bottom: sc(522) };
         let _ = AdjustWindowRect(&mut rc, style, false);
         // Ask Windows for the usable screen area (excludes the taskbar)
         let mut work = RECT::default();
@@ -1232,6 +1674,17 @@ fn main() -> Result<()> {
         let main_hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RustyMstsc"), w!("rusty-mstsc"),
             style | WS_VISIBLE, x, y, ww, wh,
             None, None, Some(hi.into()), None)?;
+        // last-used settings and computer
+        let ui = ST.with(|s| s.borrow().ui.clone());
+        ui_apply(main_hwnd, &ui);
+        if let Some(e) = ST.with(|s| s.borrow().hist.first().cloned()) {
+            set_text(main_hwnd, ID_SERVER, &e.server);
+            set_text(main_hwnd, ID_USER, &e.user);
+        }
+        update_cred_btns(main_hwnd);
+        let focus = if text(main_hwnd, ID_USER).is_empty() { ID_SERVER } else { ID_PASS };
+        let _ = SetFocus(Some(ctl(main_hwnd, focus)));
+        apply_cli(main_hwnd);
         // cleanup previous exe after update, then background update check
         if let Ok(cur) = std::env::current_exe() { let _ = std::fs::remove_file(format!("{}.old", cur.display())); }
         let src = ST.with(|s| s.borrow().update.clone());
@@ -1241,12 +1694,15 @@ fn main() -> Result<()> {
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
+            if select_all_key(&msg) { continue; }
             let root = GetAncestor(msg.hwnd, GA_ROOT);
-            if !IsDialogMessageW(root, &msg).as_bool() {
+            // dialog keys only for the launcher: session windows get Tab/Enter/Esc untouched
+            if root != main_hwnd || !IsDialogMessageW(root, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
     }
+    cleanup_temps();
     Ok(())
 }
