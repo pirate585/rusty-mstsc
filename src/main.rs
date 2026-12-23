@@ -9,6 +9,7 @@ use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Variant::*;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_MENU};
@@ -281,6 +282,7 @@ struct State {
     sign: String,
     update: String,
     ui: String,          // last-used Display / Local Resources / Experience / Advanced settings
+	tried: String,       // version we last asked to install (stops update loops)
     no_persist: bool,    // settings came from a .rdp file or /f: don't overwrite last-used
     admin: bool,
     temps: Vec<(std::path::PathBuf, std::time::Instant)>,
@@ -290,7 +292,7 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State {
         main: HWND::default(), panels: vec![], sessions: vec![], next_id: 1,
         hist: vec![], cur_file: None, gw: GwCfg::default(), sign: String::new(), update: String::new(),
-        ui: String::new(), no_persist: false, admin: false, temps: vec![],
+        ui: String::new(), no_persist: false, admin: false, temps: vec![], tried: String::new(),
         fonts: (HFONT::default(), HFONT::default(), HFONT::default()) });
 }
 
@@ -326,6 +328,7 @@ fn cfg_load() {
                 "sign" => st.sign = g(0).trim().to_string(),
                 "update" => st.update = g(0).trim().to_string(),
                 "ui" => st.ui = g(0).trim().to_string(),
+                "tried" => st.tried = g(0).trim().to_string(),
                 "gw" => st.gw = GwCfg {
                     mode: g(0).parse().unwrap_or(2),
                     host: g(1),
@@ -347,6 +350,7 @@ fn cfg_save() {
         if !st.update.is_empty() { o += &format!("update={}\n", st.update); }
         if !st.sign.is_empty() { o += &format!("sign={}\n", st.sign); }
         if !st.ui.is_empty() { o += &format!("ui={}\n", st.ui); }
+        if !st.tried.is_empty() { o += &format!("tried={}\n", st.tried); }
         // last RD Gateway settings; token is DPAPI-encrypted (current Windows user only)
         let g = &st.gw;
         let tok = if g.token.is_empty() { String::new() } else { unsafe { dpapi_hex(&g.token) }.unwrap_or_default() };
@@ -1234,9 +1238,16 @@ unsafe fn apply_update(h: HWND) {
 
 unsafe fn on_update_avail(h: HWND) {
     let Some((ver, exe, sha)) = UPD.lock().unwrap().take() else { return };
+    // already installed this version once, but this copy still reports an older one: don't loop
+    if ST.with(|s| s.borrow().tried == ver) {
+        set_status(h, &format!("v{ver} was installed but this copy still reports v{}. Check the release .exe.", env!("CARGO_PKG_VERSION")));
+        return;
+    }
     let msg = format!("rusty-mstsc {} is available (current {}).\n\nDownload and install now? The app will restart.", ver, env!("CARGO_PKG_VERSION"));
     let r = MessageBoxW(Some(h), &HSTRING::from(msg), w!("rusty-mstsc update"), MB_YESNO | MB_ICONINFORMATION);
     if r == IDYES {
+        ST.with(|s| s.borrow_mut().tried = ver.clone());
+        cfg_save();
         set_status(h, "Downloading update...");
         let hw = h.0 as isize;
         std::thread::spawn(move || download_update(hw, exe, sha));
@@ -1624,6 +1635,20 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     }
 }
 
+// Bring the window to the front, even when Windows blocks focus changes
+unsafe fn bring_to_front(h: HWND) {
+    let _ = ShowWindow(h, SW_SHOW);
+    // Borrow focus permission from the window that is currently in front
+    let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+    let me = GetCurrentThreadId();
+    let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+    // Briefly make the window "always on top", then turn that off again, so it ends up above other windows
+    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    let _ = SetForegroundWindow(h);
+    let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    if attached { let _ = AttachThreadInput(me, fg_thread, false); }
+}
+
 fn main() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -1692,6 +1717,7 @@ fn main() -> Result<()> {
             let hw = main_hwnd.0 as isize;
             std::thread::spawn(move || check_update(hw, src));
         }
+        let _ = bring_to_front(main_hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             if select_all_key(&msg) { continue; }
