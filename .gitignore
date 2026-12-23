@@ -1,6 +1,7 @@
 target/
 *.exe
 *.old
+rusty-mstsc.exe.sha256
 # FreeRDP source and build output from build-app.sh
 macos/build/
 macos/target/
