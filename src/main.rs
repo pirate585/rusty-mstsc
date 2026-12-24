@@ -12,7 +12,7 @@ use windows::Win32::System::Variant::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, VK_A, VK_CONTROL, VK_MENU};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -42,7 +42,6 @@ const GITHUB_URL: &str = "https://github.com/pirate585/rusty-mstsc";
 const DEFAULT_UPDATE_SRC: &str = "pirate585/rusty-mstsc";
 const ID_SERVER: isize = 1;
 const ID_USER: isize = 2;
-const ID_PASS: isize = 3;
 const ID_SAVE: isize = 4;
 const ID_SAVEAS: isize = 5;
 const ID_OPEN: isize = 6;
@@ -62,25 +61,92 @@ const ID_F0: isize = 20; // 6 feature checks: 20..25 (bg,font,comp,drag,anim,the
 const ID_BMP: isize = 26;
 const ID_RECON: isize = 27;
 const ID_AUTH: isize = 28;
-const ID_GWSET: isize = 29;
-const ID_SAVECRED: isize = 33;
-const ID_CREDEDIT: isize = 34;
-const ID_CREDDEL: isize = 35;
 const ID_MIC: isize = 36;
 const ID_WEBAUTHN: isize = 37;
-const ID_CREDLBL: isize = 38;
+// left-side views and the device list (stage 2)
+const ID_VIEW_CONNECT: isize = 40;
+const ID_VIEW_FAV: isize = 41;
+const ID_VIEW_DEV: isize = 42;
+const ID_LIST: isize = 43;
+const ID_DEV_FAV: isize = 44;
+const ID_DEV_DEL: isize = 45;
+const ID_DEV_UP: isize = 46;
+const ID_DEV_DOWN: isize = 47;
+const ID_SORT: isize = 48;
+// stage 4: credentials and gateways
+const ID_DEV_EDIT: isize = 54;
+const ID_VIEW_CRED: isize = 55;
+const ID_VIEW_GW: isize = 56;
+const ID_SEARCH: isize = 61;
+const ID_HEAD: isize = 62;
+const ID_GWSEL: isize = 80;
+const ID_SAVECONN: isize = 82;
+const ID_SAVEBTN: isize = 83;
+const ID_CANCELBTN: isize = 84;
+const ID_FRIENDLY: isize = 85;
+const ID_GRP_LOGON: isize = 90;
+const ID_GRP_GW: isize = 91;
+const ID_L_HINT: isize = 92;
+const ID_L_COMP: isize = 93;
+const ID_L_CRED: isize = 94;
+const ID_L_UUSER: isize = 95;
+const ID_UPWD_USER: isize = 96;
+const ID_L_UPWD: isize = 97;
+const ID_UPWD_PASS: isize = 98;
+const ID_L_AUTH: isize = 99;
+const ID_L_GW: isize = 100;
+const ID_L_GWSRV: isize = 102;
+const ID_GWSRV: isize = 103;
+const ID_L_GWLOGON: isize = 104;
+const ID_GWLOGON: isize = 105;
+const ID_L_GWTOK: isize = 106;
+const ID_GWTOK: isize = 107;
+const ID_L_GWUSER: isize = 108;
+const ID_GWUSER: isize = 109;
+const ID_L_GWPASS: isize = 110;
+const ID_GWPASS: isize = 111;
+const ID_L_FRIEND: isize = 112;
+// the Credentials and Gateway choices that mean the typed-in login or gateway on this form
+const CRED_INLINE: u64 = u64::MAX;
+const GW_INLINE: u64 = u64::MAX;
+const ID_M_CONN: isize = 70;
+const ID_M_CFG: isize = 71;
+const ID_M_FAV: isize = 72;
+const ID_M_DUP: isize = 73;
+const ID_M_DEL: isize = 74;
+const ID_M_EDIT: isize = 75;
+const ID_M_BCONN: isize = 76;
+const ID_M_BDEL: isize = 77;
+const ID_M_BCLR: isize = 78;
+const SINGLE_IDS: [isize; 5] = [ID_DEV_FAV, ID_DEV_DEL, ID_DEV_UP, ID_DEV_DOWN, ID_DEV_EDIT];
+const LIST_UI: [isize; 4] = [ID_SEARCH, ID_HEAD, ID_SORT, ID_LIST];
+const FORM_ID: isize = 500; // first control id of the form dialog; field i uses FORM_ID + i
+const GW_LOGON: [&str; 6] = ["Allow me to select later", "Ask for password", "Smart card or Windows Hello for Business", "Gateway Access Token", "Use the selected existing credential", "User name and password"];
+// gateway logon 4 = the saved credential picked on the gateway; its password is sent like "Ask for password"
+fn credsrc_idx(logon: i32) -> usize { if logon == 4 || logon == 5 { 1 } else { logon.clamp(0, 3) as usize } }
+// the saved credential of the device's gateway, for logon 4: (gateway host, user, password)
+thread_local! { static DEFAULT_UI: RefCell<String> = RefCell::new(String::new()); }
+thread_local! { static GW_CRED: RefCell<(String, String, String)> = RefCell::new(Default::default()); }
+// label ids in the form dialog (field i label = LBL_BASE + i)
+const LBL_BASE: isize = 520;
+// the credential and gateway chosen on the form (0 = none / ask when required)
+thread_local! {
+    static FORM_CRED: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static FORM_GW: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    // the device being edited on the connection form (None = a new connection)
+    static EDIT_IDX: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
+    // the list the device edit came from (1 favorites or 2 devices), so Cancel and Save go back there
+    static EDIT_BACK: std::cell::Cell<u8> = std::cell::Cell::new(2);
+}
+// stage 3: the batch bar (two or more selected) and the single-device buttons (zero or one selected)
+const ID_BATCH_LBL: isize = 50;
+const ID_BATCH_CONN: isize = 51;
+const ID_BATCH_DEL: isize = 52;
+const ID_BATCH_CLEAR: isize = 53;
+const BATCH_IDS: [isize; 4] = [ID_BATCH_LBL, ID_BATCH_CONN, ID_BATCH_DEL, ID_BATCH_CLEAR];
 const IID_NONSCRIPTABLE5: u128 = 0x4F6996D5_D7B1_412C_B0FF_063718566907;
 const TIMER_RESIZE: usize = 1;
 // gateway dialog ids
-const D_AUTO: isize = 401;
-const D_USE: isize = 402;
-const D_NONE: isize = 403;
-const D_HOST: isize = 404;
-const D_LOGON: isize = 405;
-const D_TOKEN: isize = 406;
-const D_BYPASS: isize = 407;
-const D_SHARE: isize = 408;
-const D_USERLBL: isize = 410;
 const CREDSRC: [i32; 4] = [4, 0, 1, 5]; // allow-later, password, smartcard, access token(cookie)
 
 const RES: [(i32, i32); 8] = [(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 1024), (1366, 768), (1600, 900), (1920, 1080)];
@@ -259,6 +325,62 @@ impl Default for GwCfg {
     fn default() -> Self { GwCfg { mode: 2, host: String::new(), logon: 0, bypass: false, token: String::new(), share: false } }
 }
 
+// One saved device = one entry in the list (same idea as the macOS "device").
+// Saved on one line in config.txt as: dev=name|user|fav(0/1)|last_connected(unix seconds)|gateway
+#[derive(Clone, Default)]
+// cred and gwid: id of the linked saved credential / gateway (0 = none)
+struct Device { name: String, user: String, fav: bool, last: u64, gw: String, cred: u64, gwid: u64, ui: String, friendly: String, gwi: String, cri: String }
+
+// a saved login (macOS "credential"). The password is DPAPI-encrypted in config.txt.
+#[derive(Clone, Default)]
+struct SavedCred { id: u64, name: String, user: String, pass: String, mtime: u64 }
+// a saved RD gateway (macOS "gateway"). The access token is DPAPI-encrypted in config.txt.
+#[derive(Clone, Default)]
+struct SavedGw { id: u64, name: String, host: String, logon: i32, bypass: bool, token: String, cred: u64, user: String, pass: String, mtime: u64 }
+impl Device {
+    fn to_line(&self) -> String {
+        format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", clean_field(&self.name), clean_field(&self.user),
+            self.fav as i32, self.last, clean_field(&self.gw), self.cred, self.gwid, clean_field(&self.ui), clean_field(&self.friendly), clean_field(&self.gwi), clean_field(&self.cri))
+    }
+    fn from_line(v: &str) -> Option<Device> {
+        let f: Vec<&str> = v.split('|').collect();
+        let name = f.first()?.trim().to_string();
+        if name.is_empty() { return None; }
+        Some(Device {
+            name,
+            user: f.get(1).unwrap_or(&"").to_string(),
+            fav: f.get(2).is_some_and(|x| *x == "1"),
+            last: f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0),
+            gw: f.get(4).unwrap_or(&"").to_string(),
+            cred: f.get(5).and_then(|x| x.parse().ok()).unwrap_or(0),
+            gwid: f.get(6).and_then(|x| x.parse().ok()).unwrap_or(0),
+            ui: f.get(7).unwrap_or(&"").to_string(),
+            friendly: f.get(8).unwrap_or(&"").to_string(),
+            gwi: f.get(9).unwrap_or(&"").to_string(),
+            cri: f.get(10).unwrap_or(&"").to_string(),
+        })
+    }
+}
+// '|' is the separator in config.txt, so it is removed from stored text
+fn clean_field(s: &str) -> String { s.replace(['|', '\n', '\r'], "") }
+// a value written into one .rdp line: line breaks would start a new (injected) setting
+fn rdp_val(s: &str) -> String { s.replace(['\n', '\r'], "") }
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// list order: by name, by last connected, or manual (Move up / Move down)
+#[derive(Clone, Copy, PartialEq)]
+enum SortBy { Name, Time, Manual }
+impl SortBy {
+    fn code(self) -> &'static str {
+        match self { SortBy::Name => "name", SortBy::Time => "time", SortBy::Manual => "manual" }
+    }
+    fn from_code(s: &str) -> SortBy {
+        match s { "time" => SortBy::Time, "manual" => SortBy::Manual, _ => SortBy::Name }
+    }
+}
+
 struct Session {
     id: u32,
     win: HWND,
@@ -277,6 +399,13 @@ struct State {
     sessions: Vec<Session>,
     next_id: u32,
     hist: Vec<Hist>,
+    devices: Vec<Device>,  // the device list (kept in step with hist for now)
+    sort_by: SortBy,
+    sort_desc: bool,
+    view: u8,              // 0 new connection (form), 1 favorites, 2 devices
+    shown: Vec<usize>,     // index for each row of the list (devices, credentials or gateways)
+    creds: Vec<SavedCred>,
+    gws: Vec<SavedGw>,
     cur_file: Option<String>,
     gw: GwCfg,
     sign: String,
@@ -291,7 +420,7 @@ struct State {
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State {
         main: HWND::default(), panels: vec![], sessions: vec![], next_id: 1,
-        hist: vec![], cur_file: None, gw: GwCfg::default(), sign: String::new(), update: String::new(),
+        hist: vec![], devices: vec![], sort_by: SortBy::Name, sort_desc: false, view: 0, shown: vec![], creds: vec![], gws: vec![], cur_file: None, gw: GwCfg::default(), sign: String::new(), update: String::new(),
         ui: String::new(), no_persist: false, admin: false, temps: vec![], tried: String::new(),
         fonts: (HFONT::default(), HFONT::default(), HFONT::default()) });
 }
@@ -337,8 +466,24 @@ fn cfg_load() {
                     share: g(4) == "1",
                     token: unsafe { dpapi_unhex(&g(5)) }.unwrap_or_default(),
                 },
+                "dev" => { if let Some(d) = Device::from_line(v) { st.devices.push(d); } }
+                "sort" => st.sort_by = SortBy::from_code(v),
+                "sortdesc" => st.sort_desc = v == "1",
+                "cred" => st.creds.push(SavedCred { id: g(0).parse().unwrap_or(0), name: g(1), user: g(2),
+                    pass: unsafe { dpapi_unhex(&g(3)) }.unwrap_or_default(), mtime: g(4).parse().unwrap_or(0) }),
+                "savedgw" => st.gws.push(SavedGw { id: g(0).parse().unwrap_or(0), name: g(1), host: g(2),
+                    logon: g(3).parse::<i32>().unwrap_or(0).clamp(0, 5), bypass: g(4) == "1",
+                    token: unsafe { dpapi_unhex(&g(5)) }.unwrap_or_default(), cred: g(6).parse().unwrap_or(0),
+                    user: g(7), pass: unsafe { dpapi_unhex(&g(8)) }.unwrap_or_default(), mtime: g(9).parse().unwrap_or(0) }),
                 _ => {}
             }
+        }
+        // config from before devices existed: make one device per saved history entry
+        if st.devices.is_empty() {
+            let migrated: Vec<Device> = st.hist.iter()
+                .map(|h| Device { name: h.server.clone(), user: h.user.clone(), gw: h.gw.clone(), ..Default::default() })
+                .collect();
+            st.devices = migrated;
         }
     });
 }
@@ -346,15 +491,19 @@ fn cfg_save() {
     let s = ST.with(|st| {
         let st = st.borrow();
         let mut o = String::from("# hist=server|user|gateway\n");
-        for h in &st.hist { o += &format!("hist={}|{}|{}\n", h.server, h.user, h.gw); }
-        if !st.update.is_empty() { o += &format!("update={}\n", st.update); }
-        if !st.sign.is_empty() { o += &format!("sign={}\n", st.sign); }
-        if !st.ui.is_empty() { o += &format!("ui={}\n", st.ui); }
-        if !st.tried.is_empty() { o += &format!("tried={}\n", st.tried); }
+        for h in &st.hist { o += &format!("hist={}|{}|{}\n", clean_field(&h.server), clean_field(&h.user), clean_field(&h.gw)); }
+        for d in &st.devices { o += &format!("dev={}\n", d.to_line()); }
+        o += &format!("sort={}\nsortdesc={}\n", st.sort_by.code(), st.sort_desc as i32);
+        for c in &st.creds { o += &format!("cred={}|{}|{}|{}|{}\n", c.id, clean_field(&c.name), clean_field(&c.user), enc_secret(&c.pass), c.mtime); }
+        for g in &st.gws { o += &format!("savedgw={}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n", g.id, clean_field(&g.name), clean_field(&g.host), g.logon, g.bypass as i32, enc_secret(&g.token), g.cred, clean_field(&g.user), enc_secret(&g.pass), g.mtime); }
+        if !st.update.is_empty() { o += &format!("update={}\n", clean_field(&st.update)); }
+        if !st.sign.is_empty() { o += &format!("sign={}\n", clean_field(&st.sign)); }
+        if !st.ui.is_empty() { o += &format!("ui={}\n", clean_field(&st.ui)); }
+        if !st.tried.is_empty() { o += &format!("tried={}\n", clean_field(&st.tried)); }
         // last RD Gateway settings; token is DPAPI-encrypted (current Windows user only)
         let g = &st.gw;
         let tok = if g.token.is_empty() { String::new() } else { unsafe { dpapi_hex(&g.token) }.unwrap_or_default() };
-        o += &format!("gw={}|{}|{}|{}|{}|{}\n", g.mode, g.host, g.logon, g.bypass as i32, g.share as i32, tok);
+        o += &format!("gw={}|{}|{}|{}|{}|{}\n", g.mode, clean_field(&g.host), g.logon, g.bypass as i32, g.share as i32, tok);
         o
     });
     let _ = std::fs::write(cfg_path(), s);
@@ -423,22 +572,35 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
             SendMessageW(p, m, Some(w), Some(l))
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let _ = SetBkMode(HDC(w.0 as *mut c_void), TRANSPARENT);
+            let hdc = HDC(w.0 as *mut c_void);
+            let ctrl = HWND(l.0 as *mut c_void);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            if !IsWindowEnabled(ctrl).as_bool() {
+                // a greyed-out row: grey text; a greyed-out text box also gets a grey face
+                SetTextColor(hdc, COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                let mut cls = [0u16; 32];
+                let n = GetClassNameW(ctrl, &mut cls) as usize;
+                if String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("edit") {
+                    let _ = SetBkMode(hdc, OPAQUE);
+                    SetBkColor(hdc, COLORREF(GetSysColor(COLOR_BTNFACE)));
+                    return LRESULT(GetSysColorBrush(COLOR_BTNFACE).0 as isize);
+                }
+            }
             LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
         }
         _ => DefWindowProcW(h, m, w, l),
     }
 }
 
-const PX: i32 = 12;
+const PX: i32 = 166;
 const PY: i32 = 112;
 const PW: i32 = 384;
-const PH: i32 = 332;
+const PH: i32 = 460;
 
 unsafe fn create_controls(h: HWND) {
     let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_LINK_CLASS,
+        dwICC: ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_LINK_CLASS | ICC_LISTVIEW_CLASSES,
     });
     let hi = GetModuleHandleW(None).unwrap();
     let pc = WNDCLASSW {
@@ -449,50 +611,72 @@ unsafe fn create_controls(h: HWND) {
 
     // banner
     let f1 = CreateFontW(-sc(18), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-    let f2 = CreateFontW(-sc(28), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    let f2 = CreateFontW(-sc(22), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
     let f3 = CreateFontW(-sc(11), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, 0, w!("MS Shell Dlg 2"));
     ST.with(|s| s.borrow_mut().fonts = (f1, f2, f3));
-    let a = mk(h, "STATIC", "Remote Desktop", 0, 20, 10, 370, 24, ID_H1);
-    let b = mk(h, "STATIC", "rusty-mstsc", 0, 20, 34, 370, 40, ID_H2);
+    let a = mk(h, "STATIC", "Remote Desktop", 0, 8, 8, 150, 22, ID_H1);
+    let b = mk(h, "STATIC", "rusty-mstsc", 0, 8, 28, 150, 40, ID_H2);
     SendMessageW(a, WM_SETFONT, Some(WPARAM(f1.0 as usize)), Some(LPARAM(1)));
     SendMessageW(b, WM_SETFONT, Some(WPARAM(f2.0 as usize)), Some(LPARAM(1)));
 
     // tab control
-    let tab = mk(h, "SysTabControl32", "", (WS_CLIPSIBLINGS | WS_TABSTOP).0, 6, 84, 396, 368, ID_TAB);
-    for (i, t) in ["General", "Display", "Local Resources", "Experience", "Advanced"].iter().enumerate() {
+    let tab = mk(h, "SysTabControl32", "", (WS_CLIPSIBLINGS | WS_TABSTOP).0, 160, 114, 406, 496, ID_TAB);
+    for (i, t) in ["General", "Display", "Local Resources", "Experience"].iter().enumerate() {
         let mut w = wide(t);
         let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(w.as_mut_ptr()), ..Default::default() };
         SendMessageW(tab, TCM_INSERTITEMW, Some(WPARAM(i)), Some(LPARAM(&item as *const _ as isize)));
     }
     let mut panels = vec![];
-    for _ in 0..5 {
+    for _ in 0..4 {
         let p = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmPanel"), w!(""),
             WS_CHILD | WS_CLIPCHILDREN, sc(PX), sc(PY), sc(PW), sc(PH), Some(h), None, Some(hi.into()), None).unwrap();
         panels.push(p);
     }
     ST.with(|s| s.borrow_mut().panels = panels.clone());
-    let (auto, pw, chk, grp, dl) = (0x80u32, 0x20u32, 3u32, 7u32, 3u32 | WS_VSCROLL.0);
+    // move the pages into the tab's display area, so they do not cover the tab headers
+    let mut dr = RECT { left: 0, top: 0, right: sc(406), bottom: sc(496) };
+    SendMessageW(tab, TCM_ADJUSTRECT, Some(WPARAM(0)), Some(LPARAM(&mut dr as *mut RECT as isize)));
+    for p in &panels {
+        let _ = MoveWindow(*p, sc(160) + dr.left, sc(114) + dr.top, dr.right - dr.left, dr.bottom - dr.top, true);
+    }
+    let (chk, grp, dl) = (3u32, 7u32, 3u32 | WS_VSCROLL.0);
     let t = WS_TABSTOP.0;
 
     // ---- General ----
+    // every row keeps its place; rows the current choices do not use are greyed out
     let p = panels[0];
-    mk(p, "BUTTON", "Logon settings", grp, 8, 4, 364, 188, 0);
-    mk(p, "STATIC", "Enter the name of the remote computer.", 0, 24, 22, 340, 18, 0);
-    mk(p, "STATIC", "Computer:", 0, 24, 54, 70, 18, 0);
-    mk(p, "COMBOBOX", "", 2 | 0x40 | WS_VSCROLL.0 | t, 100, 50, 262, 220, ID_SERVER);
-    mk(p, "STATIC", "User name:", 0, 24, 84, 70, 18, 0);
-    mk(p, "EDIT", "", auto | t, 100, 80, 262, 22, ID_USER);
-    mk(p, "STATIC", "Password:", 0, 24, 114, 70, 18, 0);
-    mk(p, "EDIT", "", auto | pw | t, 100, 110, 262, 22, ID_PASS);
-    mk(p, "BUTTON", "Allow me to save credentials", chk | t, 24, 140, 200, 20, ID_SAVECRED);
-    mk(p, "BUTTON", "Edit...", t, 232, 138, 62, 23, ID_CREDEDIT);
-    mk(p, "BUTTON", "Delete", t, 300, 138, 62, 23, ID_CREDDEL);
-    mk(p, "STATIC", "", 0, 24, 165, 340, 16, ID_CREDLBL);
-    mk(p, "BUTTON", "Connection settings", grp, 8, 200, 364, 100, 0);
-    mk(p, "STATIC", "Save the current connection settings to an RDP file or open a saved connection.", 0, 24, 220, 340, 34, 0);
-    mk(p, "BUTTON", "Save", t, 24, 264, 100, 24, ID_SAVE);
-    mk(p, "BUTTON", "Save As...", t, 134, 264, 100, 24, ID_SAVEAS);
-    mk(p, "BUTTON", "Open...", t, 244, 264, 100, 24, ID_OPEN);
+    let ed = 0x80 | 0x0080_0000 | t; // edit box: auto-scroll, border, tab stop
+    mk(p, "BUTTON", "Logon settings", grp, 8, 4, 364, 208, ID_GRP_LOGON);
+    mk(p, "STATIC", "Enter the name of the remote computer.", 0, 24, 20, 340, 18, ID_L_HINT);
+    mk(p, "STATIC", "Computer:", 0, 24, 46, 70, 18, ID_L_COMP);
+    mk(p, "COMBOBOX", "", 2 | 0x40 | WS_VSCROLL.0 | t, 100, 42, 262, 220, ID_SERVER);
+    mk(p, "STATIC", "Friendly name (optional):", 0, 24, 74, 148, 18, ID_L_FRIEND);
+    mk(p, "EDIT", "", ed, 176, 70, 186, 22, ID_FRIENDLY);
+    mk(p, "STATIC", "Credentials:", 0, 24, 102, 70, 18, ID_L_CRED);
+    mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 100, 98, 262, 160, ID_USER);
+    mk(p, "STATIC", "User name:", 0, 24, 130, 70, 18, ID_L_UUSER);
+    mk(p, "EDIT", "", ed, 100, 126, 262, 22, ID_UPWD_USER);
+    mk(p, "STATIC", "Password:", 0, 24, 158, 70, 18, ID_L_UPWD);
+    mk(p, "EDIT", "", ed | 0x20, 100, 154, 262, 22, ID_UPWD_PASS);
+    mk(p, "STATIC", "Server authentication:", 0, 24, 186, 130, 18, ID_L_AUTH);
+    let c = mk(p, "COMBOBOX", "", dl | t, 160, 182, 202, 100, ID_AUTH);
+    combo_fill(c, &["Connect and don't warn me", "Do not connect", "Warn me"], 2);
+    mk(p, "BUTTON", "Gateway", grp, 8, 220, 364, 188, ID_GRP_GW);
+    mk(p, "STATIC", "Gateway:", 0, 24, 242, 70, 18, ID_L_GW);
+    mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 100, 238, 262, 160, ID_GWSEL);
+    mk(p, "STATIC", "Server name:", 0, 24, 270, 70, 18, ID_L_GWSRV);
+    mk(p, "EDIT", "", ed, 100, 266, 262, 22, ID_GWSRV);
+    mk(p, "STATIC", "Logon method:", 0, 24, 298, 70, 18, ID_L_GWLOGON);
+    let gl = mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 100, 294, 262, 160, ID_GWLOGON);
+    combo_fill(gl, &GW_LOGON, 0);
+    mk(p, "STATIC", "Access token:", 0, 24, 326, 70, 18, ID_L_GWTOK);
+    mk(p, "EDIT", "", ed | 0x20, 100, 322, 262, 22, ID_GWTOK);
+    mk(p, "STATIC", "User name:", 0, 24, 354, 70, 18, ID_L_GWUSER);
+    mk(p, "EDIT", "", ed, 100, 350, 262, 22, ID_GWUSER);
+    mk(p, "STATIC", "Password:", 0, 24, 382, 70, 18, ID_L_GWPASS);
+    mk(p, "EDIT", "", ed | 0x20, 100, 378, 262, 22, ID_GWPASS);
+    mk(p, "BUTTON", "Save this connection when connecting", chk | t, 24, 418, 340, 20, ID_SAVECONN);
+    general_layout(h);
 
     // ---- Display ----
     let p = panels[1];
@@ -552,22 +736,15 @@ unsafe fn create_controls(h: HWND) {
     set_check(h, ID_BMP, true);
     set_check(h, ID_RECON, true);
 
-    // ---- Advanced ----
-    let p = panels[4];
-    mk(p, "BUTTON", "Server authentication", grp, 8, 4, 364, 88, 0);
-    mk(p, "STATIC", "If server authentication fails:", 0, 24, 22, 340, 18, 0);
-    let c = mk(p, "COMBOBOX", "", dl | t, 24, 46, 260, 100, ID_AUTH);
-    combo_fill(c, &["Connect and don't warn me", "Do not connect", "Warn me"], 2);
-    mk(p, "BUTTON", "Connect from anywhere", grp, 8, 104, 364, 100, 0);
-    mk(p, "STATIC", "Configure settings to connect through Remote Desktop Gateway when I am working remotely.", 0, 24, 122, 340, 34, 0);
-    mk(p, "BUTTON", "Settings...", t, 24, 164, 110, 24, ID_GWSET);
-
     // bottom row
-    mk(h, "STATIC", "", 0, 10, 472, 230, 18, ID_STATUS);
-    mk(h, "BUTTON", "Connect", 1 | t, 310, 466, 86, 26, ID_CONNECT);
+    mk(h, "STATIC", "", 0, 166, 652, 224, 18, ID_STATUS);
+    mk(h, "BUTTON", "Connect", 1 | t, 470, 620, 86, 26, ID_CONNECT);
+    mk(h, "BUTTON", "Save", t, 376, 620, 86, 26, ID_SAVEBTN);
+    mk(h, "BUTTON", "Cancel", t, 282, 620, 86, 26, ID_CANCELBTN);
     mk(h, "STATIC", &format!("rusty-mstsc v{} - GitHub", env!("CARGO_PKG_VERSION")),
-        0x0100, 10, 498, 300, 18, ID_LINK); // SS_NOTIFY: makes the label clickable    
-    show_page(h, 0);
+        0x0100, 396, 652, 164, 18, ID_LINK); // SS_NOTIFY: makes the label clickable
+    create_list_controls(h);
+    set_view(h, 2); // starts on the device list
     refresh_hist(h);
 }
 
@@ -598,13 +775,8 @@ unsafe fn refresh_hist(h: HWND) {
 }
 unsafe fn apply_hist(h: HWND, e: &Hist) {
     set_text(h, ID_SERVER, &e.server);
-    set_text(h, ID_USER, &e.user);
-    set_text(h, ID_PASS, ""); // password typed for another host
-    ST.with(|s| {
-        let mut s = s.borrow_mut();
-        if !e.gw.is_empty() { s.gw.mode = 1; s.gw.host = e.gw.clone(); }
-        else if s.gw.mode == 1 { s.gw.mode = 2; } // don't carry previous gateway to a direct host
-    });
+    FORM_CRED.with(|c| c.set(cred_id_for_user(&e.user)));
+    FORM_GW.with(|c| c.set(gw_id_for_host(&e.gw)));
     update_cred_btns(h);
 }
 unsafe fn hist_pick(h: HWND) {
@@ -631,18 +803,21 @@ unsafe fn ui_apply(h: HWND, v: &str) {
         set_check(h, ID_WEBAUTHN, n[base + 1] != 0);
     }
     set_slider(h, n[0].clamp(0, 8));
-    set_check(h, ID_SAVECRED, n[1] != 0);
     for (i, id) in UI_CHECKS.iter().enumerate() { set_check(h, *id, n[2 + i] != 0); }
     for (i, id) in UI_COMBOS.iter().enumerate() { set_csel(h, *id, n[2 + UI_CHECKS.len() + i].max(0)); }
+}
+// the display, resource and experience settings as one line (also the per-device format)
+unsafe fn ui_string(h: HWND) -> String {
+    let mut n = vec![slider(h), 0];
+    n.extend(UI_CHECKS.iter().map(|id| checked(h, *id) as i32));
+    n.extend(UI_COMBOS.iter().map(|id| csel(h, *id)));
+    n.extend([ID_MIC, ID_WEBAUTHN].iter().map(|id| checked(h, *id) as i32));
+    n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }
 // remember current settings (unless from .rdp//f) and write config
 unsafe fn persist(h: HWND) {
     if !ST.with(|s| s.borrow().no_persist) {
-        let mut n = vec![slider(h), checked(h, ID_SAVECRED) as i32];
-        n.extend(UI_CHECKS.iter().map(|id| checked(h, *id) as i32));
-        n.extend(UI_COMBOS.iter().map(|id| csel(h, *id)));
-        n.extend([ID_MIC, ID_WEBAUTHN].iter().map(|id| checked(h, *id) as i32));
-        let v = n.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        let v = ui_string(h);
         ST.with(|s| s.borrow_mut().ui = v);
     }
     cfg_save();
@@ -667,13 +842,15 @@ fn rdp_write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 // keep lines of the opened file that this UI does not manage
 fn rdp_merge(new: &str, old: &str) -> String {
     let key = |l: &str| l.split(':').next().unwrap_or("").trim().to_lowercase();
+    // settings that make mstsc start a program, or send the connection elsewhere: never carried over from a file
+    let risky = |k: &str| k.starts_with("alternate ") || k.starts_with("shell working") || k.starts_with("remoteapplication") || k == "use redirection server name";
     // never carry over: secrets, port (now in full address), signature (invalid after edit)
     let mut own: std::collections::HashSet<String> =
         ["password 51", "gatewayaccesstoken", "server port", "signature", "signscope"].iter().map(|s| s.to_string()).collect();
     own.extend(new.lines().map(key));
     let mut out = new.to_string();
     for l in old.lines() {
-        if l.contains(':') && !own.contains(&key(l)) { out += l; out.push('\n'); }
+        if l.contains(':') && !own.contains(&key(l)) && !risky(&key(l)) { out += l; out.push('\n'); }
     }
     out
 }
@@ -701,8 +878,7 @@ unsafe fn rdp_load(h: HWND) {
 }
 unsafe fn rdp_load_path(h: HWND, p: String) -> bool {
     let Some(t) = rdp_read(&p) else { set_status(h, "Cannot read file"); return false };
-    set_text(h, ID_USER, "");
-    set_text(h, ID_PASS, "");
+    FORM_CRED.with(|c| c.set(0));
     let (mut port, mut ct, mut auto, mut admin) = (0, 0, -1, false);
     let (mut dw, mut dh, mut full) = (0, 0, false);
     let (mut gh, mut gum, mut gcs, mut share, mut tok) = (String::new(), -1i32, -1i32, false, String::new());
@@ -712,7 +888,7 @@ unsafe fn rdp_load_path(h: HWND, p: String) -> bool {
         let n = v.trim().parse::<i32>().unwrap_or(0);
         match k.trim().to_lowercase().as_str() {
             "full address" => set_text(h, ID_SERVER, v),
-            "username" => set_text(h, ID_USER, v),
+            "username" => FORM_CRED.with(|c| c.set(cred_id_for_user(v))),
             "gatewayhostname" => gh = v.trim().to_string(),
             "gatewayusagemethod" => gum = n,
             "gatewaycredentialssource" => gcs = n,
@@ -830,60 +1006,8 @@ fn user_matches(typed: &str, saved: &str) -> bool { typed.is_empty() || typed.eq
 unsafe fn saved_cred_exists(server: &str) -> bool { read_cred(server).is_some() }
 // Edit/Delete state, masked placeholder and hint, so a blank password box doesn't look unsaved
 unsafe fn update_cred_btns(h: HWND) {
-    let cred = read_cred(&text(h, ID_SERVER));
-    let _ = EnableWindow(ctl(h, ID_CREDEDIT), cred.is_some());
-    let _ = EnableWindow(ctl(h, ID_CREDDEL), cred.is_some());
-    let typed = text(h, ID_USER);
-    let (cue, hint) = match &cred {
-        Some((u, Some(_))) if user_matches(&typed, u) => ("\u{25CF}".repeat(8), "Password is saved. Leave blank to use it.".to_string()),
-        Some((u, Some(_))) => (String::new(), format!("Saved password belongs to {u}.")),
-        Some((_, None)) => ("\u{25CF}".repeat(8), "Saved in old format. Use Edit... to re-save.".to_string()),
-        None => (String::new(), String::new()),
-    };
-    let w = wide(&cue);
-    SendMessageW(ctl(h, ID_PASS), EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(w.as_ptr() as isize)));
-    set_text(h, ID_CREDLBL, &hint);
+    refresh_form_combos(h);
 }
-unsafe fn delete_cred(h: HWND) {
-    let server = text(h, ID_SERVER);
-    let msg = HSTRING::from(format!("Delete saved credentials for {}?", server.trim()));
-    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
-    let t = wide(&cred_target(&server));
-    let mut any = false;
-    for ty in CRED_TYPES { any |= CredDeleteW(PCWSTR(t.as_ptr()), ty, Some(0)).is_ok(); }
-    set_status(h, if any { "Saved credentials deleted" } else { "Delete failed" });
-    update_cred_btns(h);
-}
-unsafe fn edit_cred(h: HWND) {
-    let server = text(h, ID_SERVER);
-    let Some(old) = read_cred(&server).map(|c| c.0) else { return };
-    let mut user = [0u16; 514];
-    let mut pass = [0u16; 257];
-    for (d, c) in user.iter_mut().zip(old.encode_utf16().take(513)) { *d = c; }
-    let msg = wide(&format!("Enter new credentials for {}", server.trim()));
-    let info = CREDUI_INFOW {
-        cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
-        hwndParent: h,
-        pszMessageText: PCWSTR(msg.as_ptr()),
-        pszCaptionText: w!("Edit saved credentials"),
-        ..Default::default()
-    };
-    let target = wide(&cred_target(&server));
-    let mut save = BOOL(0);
-    let r = CredUIPromptForCredentialsW(Some(&info), PCWSTR(target.as_ptr()), None, 0, &mut user, &mut pass,
-        Some(&mut save), CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST);
-    if r.0 != 0 { return; } // cancelled
-    let s = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]);
-    let (u, mut p) = (s(&user), s(&pass));
-    pass.fill(0);
-    if u.is_empty() || p.is_empty() { set_status(h, "User name and password required"); return; }
-    let ok = save_cred(&server, &u, &p);
-    p.clear();
-    if ok { set_text(h, ID_USER, &u); }
-    set_status(h, if ok { "Saved credentials updated" } else { "Could not save credentials" });
-    update_cred_btns(h);
-}
-
 // DPAPI-encrypt password for "password 51:b:" (current-user scope), hex-encoded
 unsafe fn dpapi_hex(pw: &str) -> Option<String> {
     let bytes: Vec<u8> = pw.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
@@ -914,11 +1038,11 @@ unsafe fn build_rdp(h: HWND, launch: bool) -> String {
     let i = slider(h) as usize;
     let (w, hh) = if i >= 8 { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } else { RES[i] };
     let mut o = String::new();
-    o += &format!("full address:s:{}\nusername:s:{}\n", text(h, ID_SERVER), text(h, ID_USER));
+    o += &format!("full address:s:{}\nusername:s:{}\n", rdp_val(&text(h, ID_SERVER)), rdp_val(&form_cred(h).map(|c| c.user).unwrap_or_default()));
     let mut has_pw = false;
     let saved = launch && saved_cred_exists(&text(h, ID_SERVER));
     if launch {
-        let pw = text(h, ID_PASS);
+        let pw = form_cred(h).map(|c| c.pass).unwrap_or_default();
         if !pw.is_empty() {
             if let Some(hex) = dpapi_hex(&pw) { o += &format!("password 51:b:{}\n", hex); has_pw = true; }
         }
@@ -942,10 +1066,10 @@ unsafe fn build_rdp(h: HWND, launch: bool) -> String {
     let tokmode = gw.mode == 1 && gw.logon == 3;
     let usage = match gw.mode { 1 => if gw.bypass && !tokmode { 2 } else { 1 }, 0 => 3, _ => 4 };
     o += &format!("gatewayhostname:s:{}\ngatewayusagemethod:i:{}\ngatewayprofileusagemethod:i:{}\ngatewaycredentialssource:i:{}\npromptcredentialonce:i:{}\n",
-        if gw.mode == 1 { gw.host.trim() } else { "" }, usage, if gw.mode == 1 { 1 } else { 0 },
-        CREDSRC[gw.logon.clamp(0, 3) as usize], gw.share as i32);
+        rdp_val(if gw.mode == 1 { gw.host.trim() } else { "" }), usage, if gw.mode == 1 { 1 } else { 0 },
+        CREDSRC[credsrc_idx(gw.logon)], gw.share as i32);
     if launch && gw.mode == 1 && gw.logon == 3 && !gw.token.trim().is_empty() {
-        o += &format!("gatewayaccesstoken:s:{}\n", gw.token.trim());
+        o += &format!("gatewayaccesstoken:s:{}\n", rdp_val(gw.token.trim()));
     }
     o
 }
@@ -1025,7 +1149,6 @@ unsafe fn hdr_color(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     }
     None
 }
-thread_local! { static GWD_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false); }
 
 unsafe fn dget(d: HWND, id: isize) -> HWND { GetDlgItem(Some(d), id as i32).unwrap_or_default() }
 unsafe fn dtext(d: HWND, id: isize) -> String {
@@ -1034,118 +1157,6 @@ unsafe fn dtext(d: HWND, id: isize) -> String {
     String::from_utf16_lossy(&b[..n as usize])
 }
 unsafe fn dchk(d: HWND, id: isize) -> bool { SendMessageW(dget(d, id), BM_GETCHECK, None, None).0 == 1 }
-unsafe fn dset_chk(d: HWND, id: isize, on: bool) { SendMessageW(dget(d, id), BM_SETCHECK, Some(WPARAM(on as usize)), None); }
-unsafe fn dlogon(d: HWND) -> i32 { SendMessageW(dget(d, D_LOGON), CB_GETCURSEL, None, None).0 as i32 }
-
-unsafe fn gwd_update(d: HWND) {
-    let use_ = dchk(d, D_USE);
-    let logon = dlogon(d);
-    let _ = EnableWindow(dget(d, D_HOST), use_);
-    let _ = EnableWindow(dget(d, D_LOGON), use_);
-    let _ = EnableWindow(dget(d, D_BYPASS), use_ && logon != 3);
-    let _ = EnableWindow(dget(d, D_TOKEN), use_ && logon == 3);
-}
-unsafe fn gwd_save(d: HWND) {
-    let mode = if dchk(d, D_USE) { 1 } else if dchk(d, D_AUTO) { 0 } else { 2 };
-    let cfg = GwCfg {
-        mode, host: dtext(d, D_HOST).trim().to_string(), logon: dlogon(d).clamp(0, 3),
-        bypass: dchk(d, D_BYPASS), token: dtext(d, D_TOKEN).trim().to_string(), share: dchk(d, D_SHARE),
-    };
-    ST.with(|s| { let mut s = s.borrow_mut(); s.gw = cfg; });
-    cfg_save();
-}
-unsafe fn gwd_close(d: HWND) {
-    GWD_DONE.with(|c| c.set(true));
-    let _ = DestroyWindow(d);
-}
-unsafe extern "system" fn gwd_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match m {
-        WM_COMMAND => {
-            match (w.0 & 0xffff) as isize {
-                D_AUTO | D_USE | D_NONE | D_LOGON => gwd_update(d),
-                1 => { gwd_save(d); gwd_close(d); }
-                2 => gwd_close(d),
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => { gwd_close(d); LRESULT(0) }
-        WM_CTLCOLORSTATIC => match hdr_color(w, l) { Some(r) => r, None => DefWindowProcW(d, m, w, l) },
-        _ => DefWindowProcW(d, m, w, l),
-    }
-}
-
-unsafe fn gw_dialog(main: HWND) {
-    let hi = GetModuleHandleW(None).unwrap();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(gwd_proc), hInstance: hi.into(), lpszClassName: w!("RmGwDlg"),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default()
-    };
-    RegisterClassW(&wc); // 2nd call fails harmlessly
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT { left: 0, top: 0, right: sc(407), bottom: sc(494) };
-    let _ = AdjustWindowRect(&mut rc, style, false);
-    let mut mr = RECT::default();
-    let _ = GetWindowRect(main, &mut mr);
-    let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmGwDlg"), w!("RD Gateway Server Settings"), style,
-        mr.left + sc(20), mr.top + sc(20), rc.right - rc.left, rc.bottom - rc.top, Some(main), None, Some(hi.into()), None).unwrap();
-
-    let (f1, f2, _) = ST.with(|s| s.borrow().fonts);
-    let a = mk(d, "STATIC", "Remote Desktop", 0, 20, 10, 370, 24, ID_H1);
-    let b = mk(d, "STATIC", "rusty-mstsc", 0, 20, 34, 370, 40, ID_H2);
-    SendMessageW(a, WM_SETFONT, Some(WPARAM(f1.0 as usize)), Some(LPARAM(1)));
-    SendMessageW(b, WM_SETFONT, Some(WPARAM(f2.0 as usize)), Some(LPARAM(1)));
-
-    let (t, rb, chk, grp, auto, pw) = (WS_TABSTOP.0, 9u32, 3u32, 7u32, 0x80u32, 0x20u32);
-    mk(d, "BUTTON", "Connection settings", grp, 10, 84, 387, 244, 0);
-    mk(d, "BUTTON", "Automatically detect RD Gateway server settings", rb | WS_GROUP.0 | t, 24, 106, 360, 20, D_AUTO);
-    mk(d, "BUTTON", "Use these RD Gateway server settings:", rb | t, 24, 132, 360, 20, D_USE);
-    mk(d, "STATIC", "Server name:", 0, 46, 162, 96, 18, 0);
-    mk(d, "EDIT", "", auto | t, 150, 158, 230, 22, D_HOST);
-    mk(d, "STATIC", "Logon method:", 0, 46, 192, 96, 18, 0);
-    let c = mk(d, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 150, 188, 230, 120, D_LOGON);
-    combo_fill(c, &["Allow me to select later", "Ask for password", "Smart card or Windows Hello for Business", "Gateway Access Token"], 0);
-    mk(d, "STATIC", "Access token:", 0, 46, 222, 96, 18, 0);
-    mk(d, "EDIT", "", auto | pw | t, 150, 218, 230, 22, D_TOKEN);
-    mk(d, "BUTTON", "Bypass RD Gateway server for local addresses", chk | t, 62, 250, 320, 20, D_BYPASS);
-    mk(d, "BUTTON", "Do not use an RD Gateway server", rb | t, 24, 284, 360, 20, D_NONE);
-    mk(d, "BUTTON", "Logon settings", grp, 10, 336, 387, 112, 0);
-    mk(d, "STATIC", "User name:", 0, 24, 358, 80, 18, 0);
-    mk(d, "STATIC", "None specified", 0, 130, 358, 240, 18, D_USERLBL);
-    mk(d, "STATIC", "You will be asked for credentials when you connect to this RD Gateway server.", 0, 24, 382, 360, 32, 0);
-    mk(d, "BUTTON", "Use my RD Gateway credentials for the remote computer", chk | t, 24, 420, 360, 20, D_SHARE);
-    mk(d, "BUTTON", "OK", 1 | t, 240, 458, 75, 26, 1);
-    mk(d, "BUTTON", "Cancel", t, 322, 458, 75, 26, 2);
-
-    // load current settings (bypass unchecked by default)
-    let g = ST.with(|s| s.borrow().gw.clone());
-    let _ = SetWindowTextW(dget(d, D_HOST), &HSTRING::from(g.host.as_str()));
-    let _ = SetWindowTextW(dget(d, D_TOKEN), &HSTRING::from(g.token.as_str()));
-    dset_chk(d, D_AUTO, g.mode == 0);
-    dset_chk(d, D_USE, g.mode == 1);
-    dset_chk(d, D_NONE, g.mode == 2);
-    dset_chk(d, D_BYPASS, g.bypass);
-    dset_chk(d, D_SHARE, g.share);
-    SendMessageW(dget(d, D_LOGON), CB_SETCURSEL, Some(WPARAM(g.logon.clamp(0, 3) as usize)), None);
-    gwd_update(d);
-
-    // modal loop
-    let _ = EnableWindow(main, false);
-    let _ = ShowWindow(d, SW_SHOW);
-    GWD_DONE.with(|c| c.set(false));
-    let mut msg = MSG::default();
-    while !GWD_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
-        if select_all_key(&msg) { continue; }
-        if !IsDialogMessageW(d, &msg).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    let _ = EnableWindow(main, true);
-    let _ = SetForegroundWindow(main);
-}
-
 
 // ================= auto-update (GitHub releases via curl.exe) =================
 // config.txt: update=<owner>/<repo>   (or full URL returning GitHub-release-style JSON)
@@ -1335,15 +1346,47 @@ unsafe fn make_host(parent: HWND) -> Option<(HWND, Disp)> {
     None
 }
 
-unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str) {
+// remembers a connection: the recent-servers history always, the device list only when save_dev is set
+unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str, save_dev: bool) {
+    let ui = if save_dev { ui_string(h) } else { String::new() };
+    let friendly = if save_dev { clean_field(text(h, ID_FRIENDLY).trim()) } else { String::new() };
+    let (fcred, fgw) = (FORM_CRED.with(|c| c.get()), FORM_GW.with(|c| c.get()));
+    let cri = if save_dev && fcred == CRED_INLINE { inline_cred_string(h) } else { String::new() };
+    let gwi = if save_dev && fgw == GW_INLINE { inline_gw_string(h) } else { String::new() };
     ST.with(|st| {
         let mut st = st.borrow_mut();
+        let now = now_secs();
+        let (fc, fg) = (FORM_CRED.with(|c| c.get()), FORM_GW.with(|c| c.get()));
+        if save_dev {
+            let edit = EDIT_IDX.with(|e| e.get()).filter(|&i| i < st.devices.len());
+            let pos = edit.or_else(|| st.devices.iter().position(|d| d.name.eq_ignore_ascii_case(server)));
+            match pos {
+                Some(i) => {
+                    let d = &mut st.devices[i];
+                    d.name = clean_field(server);
+                    d.user = clean_field(user);
+                    d.gw = clean_field(gw);
+                    d.cred = fc;
+                    d.gwid = fg;
+                    d.last = now;
+                    d.ui = ui.clone();
+                    d.friendly = friendly.clone();
+                    d.gwi = gwi.clone();
+                    d.cri = cri.clone();
+                }
+                None => st.devices.push(Device {
+                    name: clean_field(server), user: clean_field(user), gw: clean_field(gw), last: now,
+                    cred: fc, gwid: fg, ui: ui.clone(), friendly: friendly.clone(), gwi: gwi.clone(), cri: cri.clone(), ..Default::default()
+                }),
+            }
+        }
         st.hist.retain(|x| !x.server.eq_ignore_ascii_case(server));
         st.hist.insert(0, Hist { server: server.into(), user: user.into(), gw: gw.into() });
         st.hist.truncate(15);
     });
     cfg_save();
     refresh_hist(h);
+    refresh_list(h);
     set_text(h, ID_SERVER, server);
 }
 
@@ -1351,19 +1394,21 @@ unsafe fn connect(h: HWND) {
     let server = text(h, ID_SERVER).trim().to_string();
     if server.is_empty() { set_status(h, "Enter computer name"); return; }
     let (host, port) = split_port(&server);
+    sync_gw(h);
     let gw = ST.with(|s| s.borrow().gw.clone());
+    // remember the connection; the device list only when the checkbox is on
+    let user_now = form_cred(h).map(|c| c.user).unwrap_or_default();
+    remember(h, &server, &user_now, if gw.mode == 1 { gw.host.trim() } else { "" }, checked(h, ID_SAVECONN));
     let admin = ST.with(|s| s.borrow().admin);
-    if gw.mode == 1 && gw.host.trim().is_empty() { set_status(h, "Advanced > Settings: enter RD Gateway server name"); return; }
-    if gw.mode == 1 && gw.logon == 3 && gw.token.trim().is_empty() { set_status(h, "Advanced > Settings: enter Gateway Access Token"); return; }
-    if checked(h, ID_SAVECRED) {
-        let (u, pw) = (text(h, ID_USER), text(h, ID_PASS));
-        if !u.is_empty() && !pw.is_empty() && !save_cred(&server, &u, &pw) { set_status(h, "Could not save credentials"); }
+    if gw.mode == 1 && gw.host.trim().is_empty() { set_status(h, "Enter the gateway server name"); return; }
+    if gw.mode == 1 && gw.logon == 3 && gw.token.trim().is_empty() { set_status(h, "Enter the gateway access token"); return; }
+    if gw.mode == 1 && (gw.logon == 4 || gw.logon == 5) {
+        let (gh, gu, gp) = GW_CRED.with(|c| c.borrow().clone());
+        if !gu.is_empty() && gh.eq_ignore_ascii_case(gw.host.trim()) { save_cred(gw.host.trim(), &gu, &gp); }
     }
     persist(h);
     if gw.mode == 1 && gw.logon == 3 {
         // Gateway Access Token: mstscax has no token support -> real mstsc.exe via temp .rdp
-        let user = text(h, ID_USER);
-        remember(h, &server, &user, gw.host.trim());
         update_cred_btns(h);
         launch_mstsc(h);
         return;
@@ -1386,14 +1431,7 @@ unsafe fn connect(h: HWND) {
         set_status(h, "mstscax/atl not available");
         return;
     };
-    let mut user = text(h, ID_USER);
-    let mut pass = text(h, ID_PASS);
-    // blank password: use the saved one if it belongs to this user
-    if pass.is_empty() {
-        if let Some((u, Some(p))) = read_cred(&server) {
-            if user_matches(&user, &u) { if user.is_empty() { user = u; } pass = p; }
-        }
-    }
+    let (user, pass) = form_cred(h).map(|c| (c.user, c.pass)).unwrap_or_default();
     let mut failed: Vec<&'static str> = vec![];
 
     rdp.set("Server", BSTR::from(host.as_str()), &mut failed);
@@ -1452,7 +1490,7 @@ unsafe fn connect(h: HWND) {
                 t.set("GatewayProfileUsageMethod", 1i32, &mut failed);
                 t.set("GatewayHostname", BSTR::from(gw.host.trim()), &mut failed);
             }
-            t.set("GatewayCredsSource", CREDSRC[gw.logon.clamp(0, 3) as usize], &mut failed);
+            t.set("GatewayCredsSource", CREDSRC[credsrc_idx(gw.logon)], &mut failed);
             if gw.share { t.set("GatewayCredSharing", 1i32, &mut failed); }
         } else {
             let _ = DestroyWindow(sess);
@@ -1473,7 +1511,6 @@ unsafe fn connect(h: HWND) {
     }
     ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
         server: server.clone(), dynres: !multimon, last: (0, 0), retries: 0 }));
-    remember(h, &server, &user, if gw.mode == 1 { gw.host.trim() } else { "" });
     update_cred_btns(h);
     match rdp.call("Connect") {
         Ok(_) => {
@@ -1485,6 +1522,506 @@ unsafe fn connect(h: HWND) {
         Err(e) => { disconnect(h, id); set_status(h, &format!("Connect failed: {e}")); }
     }
 }
+
+// ================= left-side views: device list (stage 2) =================
+
+fn shown_devices(s: &State, view: u8) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..s.devices.len()).filter(|&i| view != 1 || s.devices[i].fav).collect();
+    match s.sort_by {
+        SortBy::Name => idx.sort_by_key(|&i| device_title(&s.devices[i]).to_lowercase()),
+        SortBy::Time => idx.sort_by_key(|&i| std::cmp::Reverse(s.devices[i].last)),
+        SortBy::Manual => {}
+    }
+    idx
+}
+
+// "5 min ago" for recent connects, the UTC date for older ones (no time-zone lookup needed)
+fn ago(last: u64) -> String {
+    if last == 0 { return "-".into(); }
+    let d = now_secs().saturating_sub(last);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86399 => format!("{} h ago", d / 3600),
+        86400..=604799 => format!("{} days ago", d / 86400),
+        _ => date_utc(last),
+    }
+}
+// days since 1970 -> calendar date (civil-from-days algorithm)
+fn date_utc(secs: u64) -> String {
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400;
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+// fill the list for the current view, then remember which device each row is
+unsafe fn selected_device(h: HWND) -> Option<usize> {
+    let _ = h;
+    let row = TILES.with(|t| t.borrow().sel.first().copied())?;
+    ST.with(|s| s.borrow().shown.get(row).copied())
+}
+
+// Connect button or Enter: the form when it is showing, otherwise the selected device
+unsafe fn enter_pressed(h: HWND) {
+    match cur_view() {
+        0 => if EDIT_IDX.with(|e| e.get()).is_some() { save_connection(h) } else { connect(h) },
+        1 | 2 => { if selected_rows(h).len() > 1 { batch_connect(h); } else { list_connect(h); } }
+        _ => saved_edit(h), // credentials / gateways: Enter edits the selected one
+    }
+}
+
+// connect to the selected device: its saved settings fill the form, then the normal connect runs
+unsafe fn list_connect(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    let d = ST.with(|s| s.borrow().devices[i].clone());
+    // connect from the list: the list stays on screen, only the form values are filled in
+    EDIT_IDX.with(|e| e.set(None));
+    set_check(h, ID_SAVECONN, false);
+    apply_device(h, &d);
+    connect(h);
+}
+
+unsafe fn list_fav(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let f = s.devices[i].fav;
+        s.devices[i].fav = !f;
+    });
+    cfg_save();
+    refresh_list(h);
+}
+
+// removes the device from the list only; saved Credential Manager entries are kept
+unsafe fn list_delete(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    let name = ST.with(|s| s.borrow().devices[i].name.clone());
+    let msg = HSTRING::from(format!("Remove \"{name}\" from the device list?\n\nSaved passwords are kept."));
+    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.devices.remove(i);
+        s.hist.retain(|x| !x.server.eq_ignore_ascii_case(&name));
+    });
+    cfg_save();
+    refresh_hist(h);
+    refresh_list(h);
+    set_status(h, "Device removed");
+}
+
+// swaps the selected device with its neighbour (manual order only)
+unsafe fn list_move(h: HWND, up: bool) {
+    let manual = ST.with(|s| s.borrow().view == 2 && s.borrow().sort_by == SortBy::Manual);
+    if !manual { return; }
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    let j = if up {
+        match i.checked_sub(1) { Some(j) => j, None => return }
+    } else { i + 1 };
+    let n = ST.with(|s| s.borrow().devices.len());
+    if j >= n { return; }
+    ST.with(|s| s.borrow_mut().devices.swap(i, j));
+    cfg_save();
+    refresh_list(h);
+    let row = ST.with(|s| s.borrow().shown.iter().position(|&x| x == j));
+    if let Some(r) = row { select_only(h, r); }
+}
+
+// ================= multi-select and the batch bar (stage 3) =================
+// rows the user has selected (Ctrl-click and Shift-click are handled by the list view itself)
+unsafe fn selected_devices(h: HWND) -> Vec<usize> {
+    let rows = selected_rows(h);
+    ST.with(|s| { let s = s.borrow(); rows.iter().filter_map(|&r| s.shown.get(r).copied()).collect::<Vec<usize>>() })
+}
+
+// one selection: the single-device buttons; two or more: the batch bar with the count
+unsafe fn batch_connect(h: HWND) {
+    let idx = selected_devices(h);
+    let devs: Vec<Device> = ST.with(|s| { let s = s.borrow(); idx.iter().map(|&i| s.devices[i].clone()).collect() });
+    let mut skipped: Vec<String> = vec![];
+    let mut started = 0usize;
+    for d in devs {
+        if !device_has_pw(&d) { skipped.push(d.name.clone()); continue; }
+        apply_device(h, &d);
+        connect(h);
+        started += 1;
+    }
+    let mut msg = format!("Started {started} session(s)");
+    if !skipped.is_empty() { msg += &format!(". Needs a password, connect these one at a time: {}", skipped.join(", ")); }
+    set_status(h, &msg);
+}
+
+// removes the selected devices after a confirmation; saved passwords are kept
+unsafe fn batch_delete(h: HWND) {
+    let mut idx = selected_devices(h);
+    let n = idx.len();
+    if n == 0 { return; }
+    let msg = HSTRING::from(format!("Delete {n} devices?\n\nTheir saved settings are removed. Saved passwords are kept."));
+    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    idx.sort_unstable_by(|a, b| b.cmp(a)); // highest index first, so the lower ones stay valid
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        for &i in &idx {
+            let name = s.devices[i].name.clone();
+            s.devices.remove(i);
+            s.hist.retain(|x| !x.server.eq_ignore_ascii_case(&name));
+        }
+    });
+    cfg_save();
+    refresh_hist(h);
+    refresh_list(h);
+    set_status(h, &format!("Removed {n} device(s)"));
+}
+
+fn enc_secret(s: &str) -> String {
+    if s.is_empty() { return String::new(); }
+    unsafe { dpapi_hex(s) }.unwrap_or_default()
+}
+fn next_id(s: &State) -> u64 {
+    s.creds.iter().map(|c| c.id).chain(s.gws.iter().map(|g| g.id)).max().unwrap_or(0) + 1
+}
+unsafe fn cur_view() -> u8 { ST.with(|s| s.borrow().view) }
+
+// the saved credential and gateway a device is linked to, if any
+fn linked(d: &Device) -> (Option<SavedCred>, Option<SavedGw>) {
+    ST.with(|s| {
+        let s = s.borrow();
+        let c = s.creds.iter().find(|c| d.cred != 0 && c.id == d.cred).cloned();
+        let g = s.gws.iter().find(|g| d.gwid != 0 && g.id == d.gwid).cloned();
+        (c, g)
+    })
+}
+// fills the form from a device: its user, then its linked credential and gateway
+unsafe fn apply_device(h: HWND, d: &Device) {
+    apply_hist(h, &Hist { server: d.name.clone(), user: d.user.clone(), gw: d.gw.clone() });
+    let ui = if d.ui.is_empty() { ST.with(|s| s.borrow().ui.clone()) } else { d.ui.clone() };
+    if !ui.is_empty() { ui_apply(h, &ui); }
+    set_text(h, ID_FRIENDLY, &d.friendly);
+    let (cred, gw) = linked(d);
+    // the typed-in credential and gateway of the device
+    inline_fill(h, d);
+    if d.cred == CRED_INLINE { FORM_CRED.with(|x| x.set(CRED_INLINE)); }
+    if d.gwid == GW_INLINE { FORM_GW.with(|x| x.set(GW_INLINE)); }
+    // the device's linked credential and gateway are the choices on the form
+    if let Some(c) = &cred { FORM_CRED.with(|x| x.set(c.id)); }
+    if let Some(g) = &gw { FORM_GW.with(|x| x.set(g.id)); }
+    let gcred = match &gw {
+        Some(g) => ST.with(|s| s.borrow().creds.iter().find(|c| g.cred != 0 && c.id == g.cred)
+            .map(|c| (g.host.clone(), c.user.clone(), c.pass.clone()))),
+        None => None,
+    };
+    GW_CRED.with(|c| *c.borrow_mut() = gcred.unwrap_or_default());
+    update_cred_btns(h);
+}
+// true when the device can connect without asking for a password
+unsafe fn device_has_pw(d: &Device) -> bool {
+    if d.cred == CRED_INLINE {
+        return d.cri.split_once(',').is_some_and(|(_, p)| !dpapi_unhex(p).unwrap_or_default().is_empty());
+    }
+    if let (Some(c), _) = linked(d) { return !c.pass.is_empty(); }
+    matches!(read_cred(&d.name), Some((u, Some(_))) if user_matches(&d.user, &u))
+}
+
+// ---- small form dialog: one row per field, OK and Cancel ----
+#[derive(Clone)]
+enum Kind { Text(String), Secret(String), Choice(Vec<String>, usize), Check(bool) }
+#[derive(Clone)]
+struct Field { label: String, kind: Kind, when: Option<(usize, usize)> } // shown only when field j's choice is `want`
+thread_local! {
+    static FORM_FIELDS: RefCell<Vec<Field>> = RefCell::new(vec![]);
+    static FORM_OUT: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    static FORM_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static FORM_REQUIRED: RefCell<Vec<usize>> = RefCell::new(vec![]);
+}
+
+// returns the field values as text (choices as their index, checkboxes as 1/0), or None on Cancel
+unsafe fn form_dialog(main: HWND, title: &str, fields: Vec<Field>, required: &[usize]) -> Option<Vec<String>> {
+    let hi = GetModuleHandleW(None).unwrap();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(form_proc), hInstance: hi.into(), lpszClassName: w!("RmForm"),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default()
+    };
+    RegisterClassW(&wc); // 2nd call fails harmlessly
+    let n = fields.len() as i32;
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let mut rc = RECT { left: 0, top: 0, right: sc(390), bottom: sc(50 + 34 * n) };
+    let _ = AdjustWindowRect(&mut rc, style, false);
+    let mut mr = RECT::default();
+    let _ = GetWindowRect(main, &mut mr);
+    let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmForm"), &HSTRING::from(title), style,
+        mr.left + sc(30), mr.top + sc(40), rc.right - rc.left, rc.bottom - rc.top,
+        Some(main), None, Some(hi.into()), None).unwrap();
+
+    let t = WS_TABSTOP.0;
+    let (auto, pw) = (0x80u32, 0x20u32);
+    for (i, f) in fields.iter().enumerate() {
+        let y = 14 + 34 * i as i32;
+        let id = FORM_ID + i as isize;
+        match &f.kind {
+            Kind::Text(v) => {
+                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
+                mk(d, "EDIT", v, auto | t, 140, y, 236, 22, id);
+            }
+            Kind::Secret(v) => {
+                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
+                mk(d, "EDIT", v, auto | pw | t, 140, y, 236, 22, id);
+            }
+            Kind::Choice(items, sel) => {
+                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
+                let c = mk(d, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 140, y, 236, 150, id);
+                let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
+                combo_fill(c, &refs, *sel);
+            }
+            Kind::Check(on) => {
+                let c = mk(d, "BUTTON", &f.label, 3 | t, 14, y, 362, 20, id);
+                SendMessageW(c, BM_SETCHECK, Some(WPARAM(*on as usize)), None);
+            }
+        }
+    }
+    let by = 10 + 34 * n;
+    mk(d, "BUTTON", "OK", 1 | t, 200, by, 80, 26, 1);
+    mk(d, "BUTTON", "Cancel", t, 290, by, 80, 26, 2);
+
+    FORM_FIELDS.with(|f| *f.borrow_mut() = fields);
+    FORM_REQUIRED.with(|r| *r.borrow_mut() = required.to_vec());
+    form_relayout(d);
+    FORM_DONE.with(|c| c.set(false));
+    FORM_OUT.with(|o| *o.borrow_mut() = None);
+    let _ = EnableWindow(main, false);
+    let _ = ShowWindow(d, SW_SHOW);
+    let _ = SetFocus(Some(dget(d, FORM_ID))); // first field
+    let mut msg = MSG::default();
+    while !FORM_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
+        if select_all_key(&msg) { continue; }
+        if !IsDialogMessageW(d, &msg).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = EnableWindow(main, true);
+    let _ = SetForegroundWindow(main);
+    FORM_OUT.with(|o| o.borrow_mut().take())
+}
+// stacks the visible fields, hides the others, and resizes the dialog to fit
+unsafe fn form_relayout(d: HWND) {
+    let fields = FORM_FIELDS.with(|f| f.borrow().clone());
+    let mut y = 14;
+    let mut shown = 0;
+    for (i, f) in fields.iter().enumerate() {
+        let on = match f.when {
+            Some((j, want)) => SendMessageW(dget(d, FORM_ID + j as isize), CB_GETCURSEL, None, None).0 as usize == want,
+            None => true,
+        };
+        let lbl = dget(d, LBL_BASE + i as isize);
+        let ctl = dget(d, FORM_ID + i as isize);
+        let sw = if on { SW_SHOW } else { SW_HIDE };
+        let _ = ShowWindow(lbl, sw);
+        let _ = ShowWindow(ctl, sw);
+        if !on { continue; }
+        match &f.kind {
+            Kind::Check(_) => { let _ = MoveWindow(ctl, sc(14), sc(y), sc(362), sc(20), true); }
+            Kind::Choice(_, _) => {
+                let _ = MoveWindow(lbl, sc(14), sc(y + 4), sc(120), sc(18), true);
+                let _ = MoveWindow(ctl, sc(140), sc(y), sc(236), sc(150), true);
+            }
+            _ => {
+                let _ = MoveWindow(lbl, sc(14), sc(y + 4), sc(120), sc(18), true);
+                let _ = MoveWindow(ctl, sc(140), sc(y), sc(236), sc(22), true);
+            }
+        }
+        y += 34;
+        shown += 1;
+    }
+    let by = 10 + 34 * shown;
+    let _ = MoveWindow(dget(d, 1), sc(200), sc(by), sc(80), sc(26), true);
+    let _ = MoveWindow(dget(d, 2), sc(290), sc(by), sc(80), sc(26), true);
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let mut rc = RECT { left: 0, top: 0, right: sc(390), bottom: sc(50 + 34 * shown) };
+    let _ = AdjustWindowRect(&mut rc, style, false);
+    let mut cur = RECT::default();
+    let _ = GetWindowRect(d, &mut cur);
+    let _ = MoveWindow(d, cur.left, cur.top, rc.right - rc.left, rc.bottom - rc.top, true);
+}
+
+unsafe extern "system" fn form_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_COMMAND => {
+            // CBN_SELCHANGE on a field: show or hide the fields that depend on it
+            if ((w.0 >> 16) & 0xffff) == 1 && (w.0 & 0xffff) as isize >= FORM_ID { form_relayout(d); return LRESULT(0); }
+            match (w.0 & 0xffff) as isize {
+                1 => {
+                    // a required field left empty: warn and keep the dialog open
+                    let required = FORM_REQUIRED.with(|r| r.borrow().clone());
+                    let missing = required.into_iter().find(|&i| dtext(d, FORM_ID + i as isize).trim().is_empty());
+                    if let Some(i) = missing {
+                        let label = FORM_FIELDS.with(|f| f.borrow()[i].label.clone());
+                        MessageBoxW(Some(d), &HSTRING::from(format!("{label} is required.")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
+                        let _ = SetFocus(Some(dget(d, FORM_ID + i as isize)));
+                        return LRESULT(0);
+                    }
+                    let v = form_values(d);
+                    FORM_OUT.with(|o| *o.borrow_mut() = Some(v));
+                    form_close(d);
+                }
+                2 => form_close(d),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => { form_close(d); LRESULT(0) }
+        WM_CTLCOLORSTATIC => match hdr_color(w, l) { Some(r) => r, None => DefWindowProcW(d, m, w, l) },
+        _ => DefWindowProcW(d, m, w, l),
+    }
+}
+unsafe fn form_close(d: HWND) {
+    FORM_DONE.with(|c| c.set(true));
+    let _ = DestroyWindow(d);
+}
+unsafe fn form_values(d: HWND) -> Vec<String> {
+    let fields = FORM_FIELDS.with(|f| f.borrow().clone());
+    let mut out = vec![];
+    for (i, f) in fields.iter().enumerate() {
+        let id = FORM_ID + i as isize;
+        let v = match &f.kind {
+            Kind::Text(_) | Kind::Secret(_) => dtext(d, id),
+            Kind::Choice(_, _) => SendMessageW(dget(d, id), CB_GETCURSEL, None, None).0.to_string(),
+            Kind::Check(_) => (dchk(d, id) as i32).to_string(),
+        };
+        out.push(v);
+    }
+    out
+}
+unsafe fn ask_yes_no(h: HWND, msg: &str) -> bool {
+    MessageBoxW(Some(h), &HSTRING::from(msg), w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) == IDYES
+}
+
+// ---- editors ----
+// credential: name, user name, password. Returns None on Cancel or when name/user are empty.
+unsafe fn cred_form(h: HWND, old: Option<&SavedCred>) -> Option<SavedCred> {
+    let o = old.cloned().unwrap_or_default();
+    let fields = vec![
+        Field { label: "Name".into(), kind: Kind::Text(o.name.clone()), when: None },
+        Field { label: "User name".into(), kind: Kind::Text(o.user.clone()), when: None },
+        Field { label: "Password".into(), kind: Kind::Secret(o.pass.clone()), when: None },
+    ];
+    let title = if old.is_some() { "Edit credential" } else { "New credential" };
+    let v = form_dialog(h, title, fields, &[0, 1])?;
+    let name = v[0].trim().to_string();
+    let user = v[1].trim().to_string();
+    if name.is_empty() || user.is_empty() { set_status(h, "Name and user name are required"); return None; }
+    Some(SavedCred { id: o.id, name: clean_field(&name), user: clean_field(&user), pass: v[2].clone(), mtime: now_secs() })
+}
+// gateway: name, server name, logon method, access token (method 3) or saved credential (method 4), bypass
+// gateway: name, server name, logon method, then the field for that method, bypass for local addresses
+unsafe fn gw_form(h: HWND, old: Option<&SavedGw>) -> Option<SavedGw> {
+    let o = old.cloned().unwrap_or_default();
+    let creds = ST.with(|s| s.borrow().creds.clone());
+    let mut cred_items = vec!["None".to_string()];
+    cred_items.extend(creds.iter().map(|c| c.name.clone()));
+    let cred_sel = creds.iter().position(|c| o.cred != 0 && c.id == o.cred).map_or(0, |p| p + 1);
+    let fields = vec![
+        Field { label: "Name".into(), kind: Kind::Text(o.name.clone()), when: None },
+        Field { label: "Server name".into(), kind: Kind::Text(o.host.clone()), when: None },
+        Field { label: "Logon method".into(), kind: Kind::Choice(GW_LOGON.iter().map(|s| s.to_string()).collect(), o.logon.clamp(0, 5) as usize), when: None },
+        Field { label: "Access token".into(), kind: Kind::Secret(o.token.clone()), when: Some((2, 3)) },
+        Field { label: "Credential".into(), kind: Kind::Choice(cred_items, cred_sel), when: Some((2, 4)) },
+        Field { label: "User name".into(), kind: Kind::Text(o.user.clone()), when: Some((2, 5)) },
+        Field { label: "Password".into(), kind: Kind::Secret(o.pass.clone()), when: Some((2, 5)) },
+        Field { label: "Bypass for local addresses".into(), kind: Kind::Check(o.bypass), when: None },
+    ];
+    let title = if old.is_some() { "Edit gateway" } else { "New gateway" };
+    let v = form_dialog(h, title, fields, &[0, 1])?;
+    let name = v[0].trim().to_string();
+    let host = v[1].trim().to_string();
+    if name.is_empty() || host.is_empty() { set_status(h, "Name and server name are required"); return None; }
+    let logon = v[2].parse::<i32>().unwrap_or(0).clamp(0, 5);
+    let ci: usize = v[4].parse().unwrap_or(0);
+    let cred = if logon == 4 && ci > 0 { creds.get(ci - 1).map_or(0, |c| c.id) } else { 0 };
+    Some(SavedGw {
+        id: o.id, name: clean_field(&name), host: clean_field(&host), logon,
+        bypass: v[7] == "1",
+        token: if logon == 3 { v[3].trim().to_string() } else { String::new() },
+        cred,
+        user: if logon == 5 { clean_field(v[5].trim()) } else { String::new() },
+        pass: if logon == 5 { v[6].clone() } else { String::new() },
+        mtime: now_secs(),
+    })
+}
+
+// ---- the credential and gateway lists ----
+unsafe fn saved_add(h: HWND) {
+    if cur_view() == 3 {
+        let Some(c) = cred_form(h, None) else { return };
+        ST.with(|s| { let mut s = s.borrow_mut(); let id = next_id(&s); s.creds.push(SavedCred { id, ..c }); });
+    } else {
+        let Some(g) = gw_form(h, None) else { return };
+        ST.with(|s| { let mut s = s.borrow_mut(); let id = next_id(&s); s.gws.push(SavedGw { id, ..g }); });
+    }
+    cfg_save();
+    refresh_list(h);
+    set_status(h, "Saved");
+}
+unsafe fn saved_edit(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select one first"); return };
+    if cur_view() == 3 {
+        let old = ST.with(|s| s.borrow().creds[i].clone());
+        let Some(c) = cred_form(h, Some(&old)) else { return };
+        ST.with(|s| s.borrow_mut().creds[i] = c);
+    } else {
+        let old = ST.with(|s| s.borrow().gws[i].clone());
+        let Some(g) = gw_form(h, Some(&old)) else { return };
+        ST.with(|s| s.borrow_mut().gws[i] = g);
+    }
+    cfg_save();
+    refresh_list(h);
+    set_status(h, "Saved");
+}
+// deleting a credential or gateway unlinks it from every device that used it
+unsafe fn saved_delete(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select one first"); return };
+    if cur_view() == 3 {
+        let (id, name) = ST.with(|s| { let s = s.borrow(); (s.creds[i].id, s.creds[i].name.clone()) });
+        if !ask_yes_no(h, &format!("Delete the credential \"{name}\"?\n\nDevices that use it will have no credential.")) { return; }
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            s.creds.remove(i);
+            for d in s.devices.iter_mut() { if d.cred == id { d.cred = 0; } }
+        });
+    } else {
+        let (id, name) = ST.with(|s| { let s = s.borrow(); (s.gws[i].id, s.gws[i].name.clone()) });
+        if !ask_yes_no(h, &format!("Delete the gateway \"{name}\"?\n\nDevices that use it will connect without a gateway.")) { return; }
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            s.gws.remove(i);
+            for d in s.devices.iter_mut() { if d.gwid == id { d.gwid = 0; } }
+        });
+    }
+    cfg_save();
+    refresh_list(h);
+    set_status(h, "Deleted");
+}
+
+// device settings: which saved credential and gateway the selected device uses
+
+// Favorite / Remove / Move up buttons do different things on the saved lists
+unsafe fn btn_new(h: HWND) { if cur_view() >= 3 { saved_add(h) } else { new_connection(h) } }
+unsafe fn btn_del(h: HWND) { if cur_view() >= 3 { saved_delete(h) } else { list_delete(h) } }
+
+unsafe fn sort_changed(h: HWND) {
+    let by = match csel(h, ID_SORT) { 1 => SortBy::Time, 2 => SortBy::Manual, _ => SortBy::Name };
+    ST.with(|s| s.borrow_mut().sort_by = by);
+    cfg_save();
+    refresh_list(h);
+}
+unsafe fn btn_edit(h: HWND) { if cur_view() >= 3 { saved_edit(h) } else { device_edit(h) } }
 
 unsafe fn show_main(h: HWND) {
     let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
@@ -1502,6 +2039,7 @@ unsafe fn disconnect(h: HWND, id: u32) {
     if let Some(cp) = &x.cp { let _ = cp.Unadvise(x.cookie); }
     if x.rdp.get_i32("Connected") != 0 { let _ = x.rdp.call("Disconnect"); }
     let _ = DestroyWindow(x.win);
+    refresh_list(h); // the Live column changes when a session ends
     if none_left { show_main(h); }
 }
 unsafe fn disconnect_all(h: HWND) {
@@ -1567,11 +2105,10 @@ unsafe fn apply_cli(h: HWND) {
             // known host: apply its history. Unknown host: keep the configured gateway.
             match ST.with(|s| s.borrow().hist.iter().find(|x| x.server.eq_ignore_ascii_case(&v)).cloned()) {
                 Some(e) => apply_hist(h, &e),
-                None => set_text(h, ID_USER, ""),
+                None => FORM_CRED.with(|c| c.set(0)),
             }
         }
         set_text(h, ID_SERVER, &v);
-        set_text(h, ID_PASS, "");
         update_cred_btns(h);
         go = true;
     }
@@ -1607,16 +2144,42 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             let (id, note) = ((w.0 & 0xffff) as isize, ((w.0 >> 16) & 0xffff) as u32);
             match id {
                 // Enter (IsDialogMessage sends IDOK = 1, which is also ID_SERVER; combo never notifies 0)
-                1 if note == 0 => connect(h),
-                ID_CONNECT => connect(h),
-                ID_CREDEDIT => edit_cred(h),
-                ID_CREDDEL => delete_cred(h),
-                ID_GWSET => gw_dialog(h),
+                1 if note == 0 => enter_pressed(h),
+                ID_CONNECT => { if cur_view() == 0 { connect(h) } else { enter_pressed(h) } }
+                ID_SAVEBTN => save_connection(h),
+                ID_CANCELBTN => edit_cancel(h),
+                ID_VIEW_CONNECT => set_view(h, 0),
+                ID_VIEW_FAV => set_view(h, 1),
+                ID_VIEW_DEV => set_view(h, 2),
+                ID_DEV_FAV => btn_new(h),
+                ID_DEV_DEL => btn_del(h),
+                ID_DEV_UP => list_move(h, true),
+                ID_DEV_DOWN => list_move(h, false),
+                ID_DEV_EDIT => btn_edit(h),
+                ID_VIEW_CRED => set_view(h, 3),
+                ID_VIEW_GW => set_view(h, 4),
+                ID_BATCH_CONN => batch_connect(h),
+                ID_BATCH_DEL => batch_delete(h),
+                ID_BATCH_CLEAR => clear_selection(h),
+                ID_LIST => tile_event(h, note),
+                ID_SEARCH if note == 0x300 => refresh_list(h), // EN_CHANGE
+                ID_M_CONN => list_connect(h),
+                ID_M_CFG => btn_edit(h),
+                ID_M_FAV => list_fav(h),
+                ID_M_DUP => dup_device(h),
+                ID_M_DEL => btn_del(h),
+                ID_M_EDIT => btn_edit(h),
+                ID_M_BCONN => batch_connect(h),
+                ID_M_BDEL => batch_delete(h),
+                ID_M_BCLR => clear_selection(h),
+                ID_SORT if note == 1 => sort_changed(h), // CBN_SELCHANGE
                 ID_OPEN => rdp_load(h),
                 ID_SAVE => rdp_save(h, false),
                 ID_SAVEAS => rdp_save(h, true),
                 ID_PERF if note == 1 => apply_preset(h, csel(h, ID_PERF).max(0) as usize),
-                ID_USER if note == 0x300 => update_cred_btns(h), // EN_CHANGE
+                ID_USER if note == 1 => combo_cred_changed(h), // CBN_SELCHANGE
+                ID_GWSEL if note == 1 => combo_gw_changed(h),
+                ID_GWLOGON if note == 1 => general_layout(h),
                 ID_SERVER => match note {
                     1 => hist_pick(h),  // CBN_SELCHANGE
                     5 => update_cred_btns(h), // CBN_EDITCHANGE
@@ -1675,7 +2238,7 @@ fn main() -> Result<()> {
         RegisterClassW(&swc);
         // fixed-size dialog look, client 408x500
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rc = RECT { left: 0, top: 0, right: sc(408), bottom: sc(522) };
+        let mut rc = RECT { left: 0, top: 0, right: sc(580), bottom: sc(676) };
         let _ = AdjustWindowRect(&mut rc, style, false);
         // Ask Windows for the usable screen area (excludes the taskbar)
         let mut work = RECT::default();
@@ -1700,14 +2263,15 @@ fn main() -> Result<()> {
             style | WS_VISIBLE, x, y, ww, wh,
             None, None, Some(hi.into()), None)?;
         // last-used settings and computer
+        DEFAULT_UI.with(|d| *d.borrow_mut() = ui_string(main_hwnd));
         let ui = ST.with(|s| s.borrow().ui.clone());
         ui_apply(main_hwnd, &ui);
         if let Some(e) = ST.with(|s| s.borrow().hist.first().cloned()) {
             set_text(main_hwnd, ID_SERVER, &e.server);
-            set_text(main_hwnd, ID_USER, &e.user);
+            FORM_CRED.with(|c| c.set(cred_id_for_user(&e.user)));
         }
         update_cred_btns(main_hwnd);
-        let focus = if text(main_hwnd, ID_USER).is_empty() { ID_SERVER } else { ID_PASS };
+        let focus = ID_SERVER;
         let _ = SetFocus(Some(ctl(main_hwnd, focus)));
         apply_cli(main_hwnd);
         // cleanup previous exe after update, then background update check
@@ -1722,6 +2286,10 @@ fn main() -> Result<()> {
         while GetMessageW(&mut msg, None, 0, 0).into() {
             if select_all_key(&msg) { continue; }
             let root = GetAncestor(msg.hwnd, GA_ROOT);
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1B && root == main_hwnd && cur_view() == 0 {
+                edit_cancel(main_hwnd);
+                continue;
+            }
             // dialog keys only for the launcher: session windows get Tab/Enter/Esc untouched
             if root != main_hwnd || !IsDialogMessageW(root, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -1731,4 +2299,785 @@ fn main() -> Result<()> {
     }
     cleanup_temps();
     Ok(())
+}
+
+
+// ================= tile grid (stage 5: replaces the ListView, same layout as the macOS grid) =================
+// notification codes sent from the grid to the main window (high word of WM_COMMAND, id = ID_LIST)
+const TN_ACTIVATE: u32 = 1; // double-click: connect (or edit a saved item)
+const TN_CHANGED: u32 = 2;  // selection changed
+const TN_MENU: u32 = 3;     // right-click: context menu
+const TN_STAR: u32 = 4;     // star: toggle favorite
+const TN_MORE: u32 = 5;     // the "..." button: context menu
+
+#[derive(Clone, Default)]
+struct Tile { title: String, sub: String, fav: bool, heart: bool, rgb: (u8, u8, u8) }
+#[derive(Default)]
+struct TileSt { items: Vec<Tile>, sel: Vec<usize>, anchor: Option<usize>, scroll: i32, event_row: usize, list: bool }
+thread_local! {
+    static TILES: RefCell<TileSt> = RefCell::new(TileSt::default());
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+// columns, tile width and tile height for a client width (in pixels)
+fn tile_geom(w: i32) -> (usize, i32, i32) {
+    let gap = sc(8);
+    if TILES.with(|t| t.borrow().list) {
+        return (1, (w - 2 * gap).max(1), sc(40)); // saved credentials and gateways: one row each
+    }
+    let (tw, th) = (sc(190), sc(128));
+    ((((w - gap) / (tw + gap)).max(1)) as usize, tw, th)
+}
+
+// which tile is under (x, y), and where: 0 body, 1 star, 2 "..." button
+fn tile_hit(w: i32, x: i32, y: i32, scroll: i32, n: usize) -> Option<(usize, u8)> {
+    let (cols, tw, th) = tile_geom(w);
+    let gap = sc(8);
+    let (xx, yy) = (x - gap, y + scroll - gap);
+    if xx < 0 || yy < 0 { return None; }
+    let (step_x, step_y) = (tw + gap, th + gap);
+    let (col, row) = ((xx / step_x) as usize, (yy / step_y) as usize);
+    if col >= cols { return None; }
+    let i = row * cols + col;
+    if i >= n { return None; }
+    let (lx, ly) = (xx - col as i32 * step_x, yy - row as i32 * step_y);
+    if lx >= tw || ly >= th { return None; }
+    let list = TILES.with(|t| t.borrow().list);
+    let zone = if list {
+        if lx >= tw - sc(30) { 2 } else if lx >= tw - sc(70) { 1 } else { 0 }
+    } else if ly < sc(26) && lx < sc(26) { 1 } else if ly < sc(26) && lx >= tw - sc(30) { 2 } else { 0 };
+    Some((i, zone))
+}
+
+// a fixed colour per name, so each device keeps the same thumbnail
+fn tile_color(name: &str) -> (u8, u8, u8) {
+    const P: [(u8, u8, u8); 6] = [(46, 94, 158), (43, 122, 120), (120, 70, 140), (170, 90, 50), (60, 110, 70), (90, 90, 140)];
+    let h = name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    P[h % P.len()]
+}
+
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "\u{2026}" }
+}
+
+unsafe fn fill_rect(dc: HDC, r: RECT, c: (u8, u8, u8)) {
+    let b = CreateSolidBrush(rgb(c.0, c.1, c.2));
+    let _ = FillRect(dc, &r, b);
+    let _ = DeleteObject(HGDIOBJ(b.0));
+}
+
+unsafe fn draw_text(dc: HDC, x: i32, y: i32, s: &str, col: COLORREF) {
+    SetTextColor(dc, col);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let _ = TextOutW(dc, x, y, &w);
+}
+
+unsafe fn paint_tiles(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
+    let _ = FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
+    let (items, sel, scroll, list) = TILES.with(|t| { let t = t.borrow(); (t.items.clone(), t.sel.clone(), t.scroll, t.list) });
+    let font = ST.with(|s| s.borrow().fonts.2);
+    SelectObject(dc, HGDIOBJ(font.0));
+    SetBkMode(dc, TRANSPARENT);
+    let heart_font = CreateFontW(-sc(22), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Symbol"));
+    let (cols, tw, th) = tile_geom(w);
+    let (gap, thumb) = (sc(8), sc(84));
+    let cap = (tw / sc(7)).max(8) as usize;
+    for (i, t) in items.iter().enumerate() {
+        let x = gap + (i % cols) as i32 * (tw + gap);
+        let y = gap + (i / cols) as i32 * (th + gap) - scroll;
+        if y + th < 0 || y > hgt { continue; }
+        if list {
+            // saved credentials and gateways: a plain row, no thumbnail
+            draw_text(dc, x + sc(10), y + sc(4), &ellipsize(&t.title, cap), rgb(20, 20, 20));
+            draw_text(dc, x + sc(10), y + sc(20), &ellipsize(&t.sub, cap), rgb(110, 110, 110));
+            draw_text(dc, x + tw - sc(30), y + sc(10), "\u{2022}\u{2022}\u{2022}", rgb(90, 90, 90));
+            if t.heart {
+                let (glyph, col) = if t.fav { ("\u{2665}", rgb(214, 48, 49)) } else { ("\u{2661}", rgb(150, 150, 150)) };
+                SelectObject(dc, HGDIOBJ(heart_font.0));
+                draw_text(dc, x + tw - sc(64), y + sc(2), glyph, col);
+                SelectObject(dc, HGDIOBJ(font.0));
+            }
+        } else {
+            let (r, g, b) = t.rgb;
+            let dark = ((r as u32 * 80 / 100) as u8, (g as u32 * 80 / 100) as u8, (b as u32 * 80 / 100) as u8);
+            // thumbnail: two bands of colour, like a wallpaper
+            fill_rect(dc, RECT { left: x, top: y, right: x + tw, bottom: y + thumb / 2 }, t.rgb);
+            fill_rect(dc, RECT { left: x, top: y + thumb / 2, right: x + tw, bottom: y + thumb }, dark);
+            if t.fav { draw_text(dc, x + sc(6), y + sc(4), "\u{2605}", rgb(255, 210, 60)); }
+            draw_text(dc, x + tw - sc(32), y + sc(4), "\u{2022}\u{2022}\u{2022}", rgb(255, 255, 255));
+            draw_text(dc, x + sc(4), y + thumb + sc(6), &ellipsize(&t.title, cap), rgb(20, 20, 20));
+            draw_text(dc, x + sc(4), y + thumb + sc(24), &ellipsize(&t.sub, cap), rgb(110, 110, 110));
+        }
+        if sel.contains(&i) {
+            let frame = RECT { left: x, top: y, right: x + tw, bottom: y + th };
+            let inner = RECT { left: x + 1, top: y + 1, right: x + tw - 1, bottom: y + th - 1 };
+            let br = CreateSolidBrush(rgb(0, 120, 215));
+            let _ = FrameRect(dc, &frame, br);
+            let _ = FrameRect(dc, &inner, br);
+            let _ = DeleteObject(HGDIOBJ(br.0));
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(heart_font.0));
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe fn repaint_hwnd(hwnd: HWND) { let _ = InvalidateRect(Some(hwnd), None, true); }
+
+// clamps the scroll position, tells the scroll bar, and repaints
+unsafe fn set_tile_scroll(hwnd: HWND, want: i32) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
+    let (cols, _tw, th) = tile_geom(w);
+    let gap = sc(8);
+    let n = TILES.with(|t| t.borrow().items.len());
+    let content = gap + n.div_ceil(cols) as i32 * (th + gap);
+    let s = want.clamp(0, (content - hgt).max(0));
+    TILES.with(|t| t.borrow_mut().scroll = s);
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        nMin: 0,
+        nMax: content,
+        nPage: hgt.max(0) as u32,
+        nPos: s,
+        ..Default::default()
+    };
+    SetScrollInfo(hwnd, SB_VERT, &si, true);
+    repaint_hwnd(hwnd);
+}
+
+// tells the main window about a grid event; the code goes in the high word of WM_COMMAND
+unsafe fn tile_notify(code: u32) {
+    let main = ST.with(|s| s.borrow().main);
+    let _ = PostMessageW(Some(main), WM_COMMAND, WPARAM((ID_LIST as usize) | ((code as usize) << 16)), LPARAM(0));
+}
+
+// Ctrl-click toggles one tile, Shift-click selects a range from the last click, a plain click selects one
+fn select_click(row: usize, shift: bool, ctrl: bool) {
+    TILES.with(|t| {
+        let mut t = t.borrow_mut();
+        match (shift, ctrl, t.anchor) {
+            (true, _, Some(a)) => { let (lo, hi) = (a.min(row), a.max(row)); t.sel = (lo..=hi).collect(); }
+            (_, true, _) => {
+                if let Some(p) = t.sel.iter().position(|&x| x == row) { t.sel.remove(p); }
+                else { t.sel.push(row); t.sel.sort_unstable(); }
+                t.anchor = Some(row);
+            }
+            _ => { t.sel = vec![row]; t.anchor = Some(row); }
+        }
+    });
+}
+
+unsafe fn tile_click(hwnd: HWND, msg: u32, keys: usize, x: i32, y: i32) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let (scroll, n) = TILES.with(|t| { let t = t.borrow(); (t.scroll, t.items.len()) });
+    let hit = tile_hit(rc.right - rc.left, x, y, scroll, n);
+    // the heart band only counts on rows that have a heart
+    let hit = hit.map(|(i, z)| (i, if z == 1 && !TILES.with(|t| t.borrow().items.get(i).is_some_and(|x| x.heart)) { 0 } else { z }));
+    let shift = keys & 0x0004 != 0; // MK_SHIFT
+    let ctrl = keys & 0x0008 != 0;  // MK_CONTROL
+    match (msg, hit) {
+        (WM_LBUTTONDOWN, Some((i, 1))) => { TILES.with(|t| t.borrow_mut().event_row = i); tile_notify(TN_STAR); }
+        (WM_LBUTTONDOWN, Some((i, 2))) => {
+            select_click(i, false, false);
+            TILES.with(|t| t.borrow_mut().event_row = i);
+            repaint_hwnd(hwnd);
+            tile_notify(TN_MORE);
+        }
+        (WM_LBUTTONDOWN, Some((i, _))) => {
+            select_click(i, shift, ctrl);
+            TILES.with(|t| t.borrow_mut().event_row = i);
+            repaint_hwnd(hwnd);
+            tile_notify(TN_CHANGED);
+        }
+        (WM_LBUTTONDOWN, None) => {
+            TILES.with(|t| { let mut t = t.borrow_mut(); t.sel.clear(); t.anchor = None; });
+            repaint_hwnd(hwnd);
+            tile_notify(TN_CHANGED);
+        }
+        (WM_LBUTTONDBLCLK, Some((i, 0))) => {
+            select_click(i, false, false);
+            TILES.with(|t| t.borrow_mut().event_row = i);
+            repaint_hwnd(hwnd);
+            tile_notify(TN_ACTIVATE);
+        }
+        (WM_RBUTTONUP, Some((i, _))) => {
+            let on = TILES.with(|t| t.borrow().sel.contains(&i));
+            if !on { select_click(i, false, false); }
+            TILES.with(|t| t.borrow_mut().event_row = i);
+            repaint_hwnd(hwnd);
+            tile_notify(TN_MENU);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn tile_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => { paint_tiles(hwnd); LRESULT(0) }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => { let s = TILES.with(|t| t.borrow().scroll); set_tile_scroll(hwnd, s); LRESULT(0) }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
+            let _ = SetFocus(Some(hwnd));
+            let x = (lp.0 & 0xffff) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
+            tile_click(hwnd, msg, wp.0, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+            let cur = TILES.with(|t| t.borrow().scroll);
+            set_tile_scroll(hwnd, cur - delta * sc(40) / 120);
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let hgt = rc.bottom - rc.top;
+            let cur = TILES.with(|t| t.borrow().scroll);
+            let new = match (wp.0 & 0xffff) as u16 {
+                0 => cur - sc(40),                       // SB_LINEUP
+                1 => cur + sc(40),                       // SB_LINEDOWN
+                2 => cur - hgt,                          // SB_PAGEUP
+                3 => cur + hgt,                          // SB_PAGEDOWN
+                4 | 5 => ((wp.0 >> 16) & 0xffff) as i32, // SB_THUMBPOSITION / SB_THUMBTRACK
+                6 => 0,                                  // SB_TOP
+                7 => i32::MAX,                           // SB_BOTTOM
+                _ => cur,
+            };
+            set_tile_scroll(hwnd, new);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// the sidebar, toolbar, tile grid and the buttons under it
+unsafe fn create_list_controls(h: HWND) {
+    let hi = GetModuleHandleW(None).unwrap();
+    let tc = WNDCLASSW {
+        style: CS_DBLCLKS, // needed for double-click to connect
+        lpfnWndProc: Some(tile_proc), hInstance: hi.into(), lpszClassName: w!("RmTiles"),
+        hbrBackground: GetSysColorBrush(COLOR_WINDOW), ..Default::default()
+    };
+    RegisterClassW(&tc);
+    let t = WS_TABSTOP.0;
+    // sidebar
+    mk(h, "BUTTON", "Favorites", t, 8, 114, 140, 26, ID_VIEW_FAV);
+    mk(h, "BUTTON", "Devices", t, 8, 146, 140, 26, ID_VIEW_DEV);
+    mk(h, "BUTTON", "Credentials", t, 8, 178, 140, 26, ID_VIEW_CRED);
+    mk(h, "BUTTON", "Gateways", t, 8, 210, 140, 26, ID_VIEW_GW);
+    // heading and toolbar; "+" opens the connection form
+    mk(h, "STATIC", "Saved Devices", 0, 166, 34, 400, 18, ID_HEAD);
+    mk(h, "EDIT", "", t, 166, 57, 204, 22, ID_SEARCH);
+    let c = mk(h, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 380, 56, 190, 120, ID_SORT);
+    let sel = ST.with(|s| match s.borrow().sort_by { SortBy::Name => 0, SortBy::Time => 1, SortBy::Manual => 2 });
+    combo_fill(c, &["Device name", "Last connected", "Manual"], sel);
+    // the tile grid
+    mk(h, "RmTiles", "", WS_VSCROLL.0, 166, 90, 404, 316, ID_LIST);
+    // buttons for a single device or a saved item
+    mk(h, "BUTTON", "New", t, 166, 418, 90, 24, ID_DEV_FAV);
+    mk(h, "BUTTON", "Edit", t, 262, 418, 90, 24, ID_DEV_EDIT);
+    mk(h, "BUTTON", "Remove", t, 358, 418, 90, 24, ID_DEV_DEL);
+    mk(h, "BUTTON", "Move up", t, 454, 418, 90, 24, ID_DEV_UP);
+    mk(h, "BUTTON", "Move down", t, 166, 448, 90, 24, ID_DEV_DOWN);
+    // batch bar, for two or more selected
+    mk(h, "STATIC", "", 0, 166, 422, 90, 18, ID_BATCH_LBL);
+    mk(h, "BUTTON", "Connect", t, 262, 418, 90, 24, ID_BATCH_CONN);
+    mk(h, "BUTTON", "Delete", t, 358, 418, 90, 24, ID_BATCH_DEL);
+    mk(h, "BUTTON", "Clear selection", t, 454, 418, 110, 24, ID_BATCH_CLEAR);
+    for id in LIST_UI.into_iter().chain(SINGLE_IDS).chain(BATCH_IDS) { let _ = ShowWindow(ctl(h, id), SW_HIDE); }
+}
+
+// switch between the form (0) and the lists (1 favorites, 2 devices, 3 credentials, 4 gateways)
+unsafe fn set_view(h: HWND, v: u8) {
+    ST.with(|s| s.borrow_mut().view = v);
+    let list_mode = v != 0;
+    for id in [ID_TAB] { let _ = ShowWindow(ctl(h, id), if list_mode { SW_HIDE } else { SW_SHOW }); }
+    if list_mode {
+        let panels = ST.with(|s| s.borrow().panels.clone());
+        for p in panels { let _ = ShowWindow(p, SW_HIDE); }
+    } else {
+        let n = SendMessageW(ctl(h, ID_TAB), TCM_GETCURSEL, None, None).0;
+        show_page(h, n.max(0) as usize);
+    }
+    for id in LIST_UI { let _ = ShowWindow(ctl(h, id), if list_mode { SW_SHOW } else { SW_HIDE }); }
+    // the open view's sidebar button is greyed out so it looks selected
+    for (id, which) in [(ID_VIEW_FAV, 1u8), (ID_VIEW_DEV, 2), (ID_VIEW_CRED, 3), (ID_VIEW_GW, 4)] {
+        let _ = EnableWindow(ctl(h, id), which != v);
+    }
+    if v != 0 { EDIT_IDX.with(|e| e.set(None)); }
+    form_buttons(h);
+    // Connect is for the connection form and the device lists only
+    let _ = ShowWindow(ctl(h, ID_CONNECT), if v >= 3 { SW_HIDE } else { SW_SHOW });
+    refresh_list(h);
+}
+
+// fill the tile grid for the current view, applying the search box
+unsafe fn refresh_list(h: HWND) {
+    let view = cur_view();
+    let q = text(h, ID_SEARCH).trim().to_lowercase();
+    let heading = match view { 1 => "Favorites", 3 => "Saved Credentials", 4 => "Saved Gateways", _ => "Saved Devices" };
+    set_text(h, ID_HEAD, heading);
+    let (shown, items): (Vec<usize>, Vec<Tile>) = ST.with(|s| {
+        let s = s.borrow();
+        let all: Vec<(usize, Tile)> = match view {
+            3 => s.creds.iter().enumerate().map(|(i, c)| (i, Tile {
+                title: c.name.clone(),
+                sub: format!("{}  \u{00B7}  {}", if c.user.is_empty() { "No user".to_string() } else { c.user.clone() }, modified_text(c.mtime)),
+                fav: false, heart: false, rgb: tile_color(&c.name) })).collect(),
+            4 => s.gws.iter().enumerate().map(|(i, g)| (i, Tile {
+                title: g.name.clone(), sub: format!("{}  \u{00B7}  {}", g.host, modified_text(g.mtime)), fav: false, heart: false, rgb: tile_color(&g.name) })).collect(),
+            _ => shown_devices(&s, view).into_iter().map(|i| {
+                let d = &s.devices[i];
+                (i, Tile {
+                    title: device_title(d),
+                    sub: device_sub(&s, d),
+                    fav: d.fav, heart: true, rgb: tile_color(&d.name) })
+            }).collect(),
+        };
+        all.into_iter()
+            .filter(|(_, t)| q.is_empty() || t.title.to_lowercase().contains(&q) || t.sub.to_lowercase().contains(&q))
+            .unzip()
+    });
+    ST.with(|s| s.borrow_mut().shown = shown);
+    TILES.with(|t| {
+        let mut t = t.borrow_mut();
+        t.items = items;
+        t.list = true;
+        let n = t.items.len();
+        t.sel.retain(|&r| r < n);
+        if t.anchor.is_some_and(|a| a >= n) { t.anchor = None; }
+    });
+    let tiles = ctl(h, ID_LIST);
+    let scroll = TILES.with(|t| t.borrow().scroll);
+    set_tile_scroll(tiles, scroll);
+    // Move up / Move down only make sense for the manual order; "Edit..." is always there for saved items
+    let manual = view == 2 && ST.with(|s| s.borrow().sort_by == SortBy::Manual);
+    let _ = EnableWindow(ctl(h, ID_DEV_UP), manual);
+    let _ = EnableWindow(ctl(h, ID_DEV_DOWN), manual);
+    refresh_form_combos(h);
+    update_selection_ui(h);
+}
+
+// rows the user has selected in the tile grid
+unsafe fn selected_rows(_h: HWND) -> Vec<usize> {
+    TILES.with(|t| t.borrow().sel.clone())
+}
+
+// one selection: the single-device buttons; two or more: the batch bar with the count
+unsafe fn update_selection_ui(h: HWND) {
+    let view = cur_view();
+    let list_mode = view != 0;
+    let devices = view == 1 || view == 2;
+    let saved = view >= 3;
+    let n = if list_mode { selected_rows(h).len() } else { 0 };
+    let dev_single = devices && n < 2;
+    let multi = devices && n >= 2;
+    let show = |id: isize, on: bool| { let _ = ShowWindow(ctl(h, id), if on { SW_SHOW } else { SW_HIDE }); };
+    // New / Add is always there in the device and saved lists (not while several are selected)
+    show(ID_DEV_FAV, (devices && !multi) || saved);
+    show(ID_DEV_EDIT, dev_single || saved);
+    show(ID_DEV_DEL, dev_single || saved);
+    show(ID_DEV_UP, dev_single);
+    show(ID_DEV_DOWN, dev_single);
+    for id in BATCH_IDS { show(id, multi); }
+    show(ID_SORT, devices);
+    if saved {
+        set_text(h, ID_DEV_FAV, "Add...");
+        set_text(h, ID_DEV_EDIT, "Edit...");
+        set_text(h, ID_DEV_DEL, "Delete");
+    } else {
+        set_text(h, ID_DEV_FAV, "New");
+        set_text(h, ID_DEV_EDIT, "Edit");
+        set_text(h, ID_DEV_DEL, "Remove");
+    }
+    if multi {
+        set_text(h, ID_BATCH_LBL, &format!("{n} selected"));
+        set_text(h, ID_BATCH_CONN, &format!("Connect {n}"));
+        set_text(h, ID_BATCH_DEL, &format!("Delete {n}"));
+    }
+}
+
+// one row only (used after moving a device)
+unsafe fn select_only(h: HWND, row: usize) {
+    TILES.with(|t| { let mut t = t.borrow_mut(); t.sel = vec![row]; t.anchor = Some(row); });
+    repaint_hwnd(ctl(h, ID_LIST));
+    update_selection_ui(h);
+}
+
+// every tile deselected
+unsafe fn clear_selection(h: HWND) {
+    TILES.with(|t| { let mut t = t.borrow_mut(); t.sel.clear(); t.anchor = None; });
+    repaint_hwnd(ctl(h, ID_LIST));
+    update_selection_ui(h);
+}
+
+// messages from the tile grid
+unsafe fn tile_event(h: HWND, code: u32) {
+    let row = TILES.with(|t| t.borrow().event_row);
+    match code {
+        TN_ACTIVATE => enter_pressed(h),
+        TN_CHANGED => update_selection_ui(h),
+        TN_MENU | TN_MORE => show_tile_menu(h),
+        TN_STAR => { if matches!(cur_view(), 1 | 2) { fav_row(h, row); } }
+        _ => {}
+    }
+}
+
+// star on a device tile
+unsafe fn fav_row(h: HWND, row: usize) {
+    let Some(i) = ST.with(|s| s.borrow().shown.get(row).copied()) else { return };
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let f = s.devices[i].fav;
+        s.devices[i].fav = !f;
+    });
+    cfg_save();
+    refresh_list(h);
+}
+
+// the right-click and "..." menu; it acts on the selection
+unsafe fn show_tile_menu(h: HWND) {
+    let saved = cur_view() >= 3;
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let n = selected_rows(h).len();
+    if !saved && n >= 2 {
+        // several devices selected: the same actions as the batch bar
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_BCONN as usize, &HSTRING::from(format!("Connect {n}")));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_BDEL as usize, &HSTRING::from(format!("Delete {n}")));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_BCLR as usize, w!("Clear selection"));
+    } else if saved {
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_EDIT as usize, w!("Edit..."));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Delete..."));
+    } else {
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_CONN as usize, w!("Connect"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_CFG as usize, w!("Edit..."));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_FAV as usize, w!("Favorite"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_DUP as usize, w!("Duplicate"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Remove..."));
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(h);
+    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), h, None);
+    let _ = DestroyMenu(menu);
+}
+
+// copy of the selected device, with "(copy)" added to its name
+unsafe fn dup_device(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let mut d = s.devices[i].clone();
+        d.name = format!("{} (copy)", d.name);
+        d.fav = false;
+        s.devices.push(d);
+    });
+    cfg_save();
+    refresh_list(h);
+    set_status(h, "Device duplicated");
+}
+
+
+// ---- the Credentials and Gateway choices on the form (they replace the User name and Password fields) ----
+// the saved credential chosen on the form; None = "Ask when required"
+unsafe fn form_cred(h: HWND) -> Option<SavedCred> {
+    let id = FORM_CRED.with(|c| c.get());
+    if id == CRED_INLINE {
+        // user name and password typed on the form
+        return Some(SavedCred { id: 0, name: String::new(), user: text(h, ID_UPWD_USER).trim().to_string(), pass: text(h, ID_UPWD_PASS), mtime: 0 });
+    }
+    if id == 0 { return None; }
+    ST.with(|s| s.borrow().creds.iter().find(|c| c.id == id).cloned())
+}
+// the saved credential with this user name (0 when none)
+fn cred_id_for_user(user: &str) -> u64 {
+    if user.is_empty() { return 0; }
+    ST.with(|s| s.borrow().creds.iter().find(|c| c.user.eq_ignore_ascii_case(user)).map_or(0, |c| c.id))
+}
+// the saved gateway with this server name (0 when none)
+fn gw_id_for_host(host: &str) -> u64 {
+    if host.is_empty() { return 0; }
+    ST.with(|s| s.borrow().gws.iter().find(|g| g.host.eq_ignore_ascii_case(host)).map_or(0, |g| g.id))
+}
+// fills both choice lists from the saved lists, keeping the choice when it still exists
+// fills both choice lists from the saved lists, keeping the choice when it still exists
+unsafe fn refresh_form_combos(h: HWND) {
+    let (creds, gws) = ST.with(|s| { let s = s.borrow(); (s.creds.clone(), s.gws.clone()) });
+    let cid = FORM_CRED.with(|c| c.get());
+    let gid = FORM_GW.with(|c| c.get());
+    let cid = if cid == CRED_INLINE || creds.iter().any(|c| c.id == cid) { cid } else { 0 };
+    let gid = if gid == GW_INLINE || gws.iter().any(|g| g.id == gid) { gid } else { 0 };
+    FORM_CRED.with(|c| c.set(cid));
+    FORM_GW.with(|c| c.set(gid));
+
+    // Ask when required, user name and password, then the saved credentials, then Add new
+    let mut citems = vec!["Ask when required".to_string(), "User name and password".to_string()];
+    citems.extend(creds.iter().map(|c| c.name.clone()));
+    citems.push("Add new credential...".to_string());
+    let crefs: Vec<&str> = citems.iter().map(|s| s.as_str()).collect();
+    let cs = if cid == CRED_INLINE { 1 } else { creds.iter().position(|c| c.id == cid).map_or(0, |p| p + 2) };
+    SendMessageW(ctl(h, ID_USER), CB_RESETCONTENT, None, None);
+    combo_fill(ctl(h, ID_USER), &crefs, cs);
+
+    // None, then the gateway typed on the form, then the saved gateways, then Add new
+    let mut gitems = vec!["None".to_string(), "Use these gateway config".to_string()];
+    gitems.extend(gws.iter().map(|g| g.name.clone()));
+    gitems.push("Add new gateway...".to_string());
+    let grefs: Vec<&str> = gitems.iter().map(|s| s.as_str()).collect();
+    let gs = if gid == GW_INLINE { 1 } else { gws.iter().position(|g| g.id == gid).map_or(0, |p| p + 2) };
+    SendMessageW(ctl(h, ID_GWSEL), CB_RESETCONTENT, None, None);
+    combo_fill(ctl(h, ID_GWSEL), &grefs, gs);
+    sync_gw(h);
+    general_layout(h);
+}
+// the gateway chosen on the form becomes the gateway for the next connection
+// the gateway chosen on the form becomes the gateway for the next connection
+unsafe fn sync_gw(h: HWND) {
+    let gid = FORM_GW.with(|c| c.get());
+    if gid == GW_INLINE {
+        // the gateway typed on the form
+        let host = text(h, ID_GWSRV).trim().to_string();
+        let logon = csel(h, ID_GWLOGON).clamp(0, 5);
+        let token = if logon == 3 { text(h, ID_GWTOK).trim().to_string() } else { String::new() };
+        let login = match logon {
+            4 => { let (u, p) = form_cred(h).map(|c| (c.user, c.pass)).unwrap_or_default(); (host.clone(), u, p) }
+            5 => (host.clone(), text(h, ID_GWUSER).trim().to_string(), text(h, ID_GWPASS)),
+            _ => Default::default(),
+        };
+        GW_CRED.with(|c| *c.borrow_mut() = login);
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let share = s.gw.share;
+            s.gw = GwCfg { mode: 1, host, logon, bypass: false, token, share };
+        });
+        return;
+    }
+    let found = ST.with(|s| s.borrow().gws.iter().find(|g| gid != 0 && g.id == gid).cloned());
+    // the login the gateway uses: the chosen credential, or the gateway's own user name and password
+    let login = match &found {
+        Some(g) if g.logon == 4 => ST.with(|s| s.borrow().creds.iter().find(|c| c.id == g.cred)
+            .map(|c| (g.host.clone(), c.user.clone(), c.pass.clone())).unwrap_or_default()),
+        Some(g) if g.logon == 5 => (g.host.clone(), g.user.clone(), g.pass.clone()),
+        _ => (String::new(), String::new(), String::new()),
+    };
+    GW_CRED.with(|c| *c.borrow_mut() = login);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        let share = s.gw.share;
+        s.gw = match &found {
+            Some(g) => GwCfg { mode: 1, host: g.host.clone(), logon: g.logon, bypass: g.bypass, token: g.token.clone(), share },
+            None => GwCfg { mode: 2, host: String::new(), logon: 0, bypass: false, token: String::new(), share },
+        };
+    });
+}
+unsafe fn combo_cred_changed(h: HWND) {
+    let i = csel(h, ID_USER);
+    let n = ST.with(|s| s.borrow().creds.len()) as i32;
+    if i == n + 2 {
+        // "Add new credential...": a new saved credential, selected when saved; otherwise the old choice stays
+        let before = FORM_CRED.with(|c| c.get());
+        match cred_form(h, None) {
+            Some(c) => {
+                let id = ST.with(|s| { let mut s = s.borrow_mut(); let id = next_id(&s); s.creds.push(SavedCred { id, ..c }); id });
+                cfg_save();
+                FORM_CRED.with(|x| x.set(id));
+            }
+            None => FORM_CRED.with(|x| x.set(before)),
+        }
+        refresh_list(h);
+        return;
+    }
+    let id = match i {
+        0 => 0,
+        1 => CRED_INLINE,
+        _ => ST.with(|s| s.borrow().creds.get(i as usize - 2).map_or(0, |c| c.id)),
+    };
+    FORM_CRED.with(|c| c.set(id));
+    general_layout(h);
+}
+unsafe fn combo_gw_changed(h: HWND) {
+    let i = csel(h, ID_GWSEL);
+    let n = ST.with(|s| s.borrow().gws.len()) as i32;
+    if i == n + 2 {
+        // "Add new gateway...": a new saved gateway, selected when saved; otherwise the old choice stays
+        let before = FORM_GW.with(|c| c.get());
+        match gw_form(h, None) {
+            Some(g) => {
+                let id = ST.with(|s| { let mut s = s.borrow_mut(); let id = next_id(&s); s.gws.push(SavedGw { id, ..g }); id });
+                cfg_save();
+                FORM_GW.with(|x| x.set(id));
+            }
+            None => FORM_GW.with(|x| x.set(before)),
+        }
+        refresh_list(h);
+        return;
+    }
+    let id = match i {
+        0 => 0,
+        1 => GW_INLINE,
+        _ => ST.with(|s| s.borrow().gws.get(i as usize - 2).map_or(0, |g| g.id)),
+    };
+    FORM_GW.with(|c| c.set(id));
+    sync_gw(h);
+    general_layout(h);
+}
+
+
+// the Save button: stores the connection as a device (the one being edited, or a new one)
+unsafe fn save_connection(h: HWND) {
+    let server = text(h, ID_SERVER).trim().to_string();
+    if server.is_empty() { set_status(h, "Enter computer name"); return; }
+    sync_gw(h);
+    let gw = ST.with(|s| s.borrow().gw.clone());
+    let user = form_cred(h).map(|c| c.user).unwrap_or_default();
+    remember(h, &server, &user, if gw.mode == 1 { gw.host.trim() } else { "" }, true);
+    // back to the list the form came from
+    EDIT_IDX.with(|e| e.set(None));
+    set_view(h, EDIT_BACK.with(|e| e.get()));
+    set_status(h, "Device saved");
+}
+
+// Edit on a device: opens the connection form with all of the device's settings
+unsafe fn device_edit(h: HWND) {
+    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    let d = ST.with(|s| s.borrow().devices[i].clone());
+    let back = cur_view();
+    let _ = SendMessageW(ctl(h, ID_TAB), TCM_SETCURSEL, Some(WPARAM(0)), None);
+    set_view(h, 0);
+    EDIT_BACK.with(|e| e.set(if back == 1 { 1 } else { 2 }));
+    EDIT_IDX.with(|e| e.set(Some(i)));
+    form_buttons(h);
+    apply_device(h, &d);
+    set_check(h, ID_SAVECONN, false);
+    set_status(h, &format!("Editing {}", d.name));
+}
+
+
+// "Modified 5 min ago" for entries saved by this version; older entries have no time
+fn modified_text(t: u64) -> String {
+    if t == 0 { "Modified unknown".into() } else { format!("Modified {}", ago(t)) }
+}
+
+// the gateway a device uses: the saved gateway's name, else its server name, else none
+fn gateway_label(s: &State, d: &Device) -> String {
+    if let Some(g) = s.gws.iter().find(|g| d.gwid != 0 && g.id == d.gwid) { return g.name.clone(); }
+    if !d.gw.is_empty() { return d.gw.clone(); }
+    "none".into()
+}
+
+// Save and Cancel show on the connection form
+unsafe fn form_buttons(h: HWND) {
+    let form = cur_view() == 0;
+    let _ = ShowWindow(ctl(h, ID_SAVEBTN), if form { SW_SHOW } else { SW_HIDE });
+    let _ = ShowWindow(ctl(h, ID_CANCELBTN), if form { SW_SHOW } else { SW_HIDE });
+}
+
+// New: an empty connection form on the General tab, focus on the server name
+unsafe fn new_connection(h: HWND) {
+    let back = cur_view();
+    EDIT_BACK.with(|e| e.set(if back == 1 { 1 } else { 2 }));
+    EDIT_IDX.with(|e| e.set(None));
+    let _ = SendMessageW(ctl(h, ID_TAB), TCM_SETCURSEL, Some(WPARAM(0)), None);
+    set_view(h, 0);
+    clear_form(h);
+    let _ = SetFocus(Some(ctl(h, ID_SERVER)));
+}
+
+// empties the device fields: server, credential, gateway and the save checkbox
+unsafe fn clear_form(h: HWND) {
+    FORM_CRED.with(|c| c.set(0));
+    FORM_GW.with(|c| c.set(0));
+    GW_CRED.with(|c| *c.borrow_mut() = Default::default());
+    set_text(h, ID_SERVER, "");
+    set_text(h, ID_FRIENDLY, "");
+    inline_fill(h, &Device::default());
+    set_check(h, ID_SAVECONN, false);
+    let defaults = DEFAULT_UI.with(|d| d.borrow().clone());
+    if !defaults.is_empty() { ui_apply(h, &defaults); }
+    refresh_form_combos(h);
+    form_buttons(h);
+}
+
+// Esc or Cancel while editing a device: back to the device list, nothing saved
+unsafe fn edit_cancel(h: HWND) {
+    EDIT_IDX.with(|e| e.set(None));
+    set_view(h, EDIT_BACK.with(|e| e.get()));
+    set_status(h, "Cancelled");
+}
+
+
+// a device's row title: the friendly name, or the computer name when there is none
+fn device_title(d: &Device) -> String {
+    if d.friendly.is_empty() { d.name.clone() } else { d.friendly.clone() }
+}
+// a device's row subtitle: user and gateway, with the computer name first when a friendly name is set
+fn device_sub(s: &State, d: &Device) -> String {
+    let user = if d.user.is_empty() { "No credentials".to_string() } else { d.user.clone() };
+    let gw = format!("Gateway: {}", gateway_label(s, d));
+    if d.friendly.is_empty() { format!("{user}  \u{00B7}  {gw}") } else { format!("{}  \u{00B7}  {user}  \u{00B7}  {gw}", d.name) }
+}
+
+
+
+// lays out the General tab for the current choices: the user name and password rows when the
+// credential is typed in, and the gateway rows when the gateway is typed in
+unsafe fn general_layout(h: HWND) {
+    let userpass = FORM_CRED.with(|c| c.get()) == CRED_INLINE;
+    let inline_gw = FORM_GW.with(|c| c.get()) == GW_INLINE;
+    let logon = csel(h, ID_GWLOGON).clamp(0, 5);
+    // a row is greyed out (label and field) when the current choices do not use it
+    let on = |id: isize, yes: bool| { let _ = EnableWindow(ctl(h, id), yes); };
+    for id in [ID_L_UUSER, ID_UPWD_USER, ID_L_UPWD, ID_UPWD_PASS] { on(id, userpass); }
+    for id in [ID_L_GWSRV, ID_GWSRV, ID_L_GWLOGON, ID_GWLOGON] { on(id, inline_gw); }
+    for id in [ID_L_GWTOK, ID_GWTOK] { on(id, inline_gw && logon == 3); }
+    for id in [ID_L_GWUSER, ID_GWUSER, ID_L_GWPASS, ID_GWPASS] { on(id, inline_gw && logon == 5); }
+}
+
+
+// the typed-in credential as one device field: user,encrypted password (no commas in the user name)
+unsafe fn inline_cred_string(h: HWND) -> String {
+    let user = clean_field(&text(h, ID_UPWD_USER).trim().replace(',', ""));
+    format!("{},{}", user, enc_secret(&text(h, ID_UPWD_PASS)))
+}
+
+// the typed-in gateway as one device field: logon,server,user,encrypted password,encrypted token
+unsafe fn inline_gw_string(h: HWND) -> String {
+    let host = clean_field(&text(h, ID_GWSRV).trim().replace(',', ""));
+    let logon = csel(h, ID_GWLOGON).max(0);
+    let user = clean_field(&text(h, ID_GWUSER).trim().replace(',', ""));
+    let pass = enc_secret(&text(h, ID_GWPASS));
+    let tok = enc_secret(&text(h, ID_GWTOK).trim());
+    format!("{logon},{host},{user},{pass},{tok}")
+}
+
+// fills the typed-in credential and gateway fields from a device (empty when it has none)
+unsafe fn inline_fill(h: HWND, d: &Device) {
+    let (cu, cp) = match d.cri.split_once(',') {
+        Some((u, p)) => (u.to_string(), dpapi_unhex(p).unwrap_or_default()),
+        None => (String::new(), String::new()),
+    };
+    set_text(h, ID_UPWD_USER, &cu);
+    set_text(h, ID_UPWD_PASS, &cp);
+    let g: Vec<&str> = d.gwi.split(',').collect();
+    let gf = |i: usize| g.get(i).copied().unwrap_or("");
+    let logon: i32 = gf(0).parse().unwrap_or(0).clamp(0, 5);
+    set_text(h, ID_GWSRV, gf(1));
+    set_csel(h, ID_GWLOGON, logon);
+    set_text(h, ID_GWUSER, gf(2));
+    set_text(h, ID_GWPASS, &dpapi_unhex(gf(3)).unwrap_or_default());
+    set_text(h, ID_GWTOK, &dpapi_unhex(gf(4)).unwrap_or_default());
 }
