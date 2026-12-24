@@ -9,7 +9,7 @@ use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Variant::*;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, VK_A, VK_CONTROL, VK_MENU};
@@ -30,6 +30,7 @@ const WM_SESS_CLOSE: u32 = WM_APP + 2;
 const WM_UPDATE_AVAIL: u32 = WM_APP + 3;
 const WM_UPDATE_READY: u32 = WM_APP + 4;
 const WM_UPDATE_FAIL: u32 = WM_APP + 5;
+const WM_CONNECT_FAIL: u32 = WM_APP + 6; // wparam = session id; text is in CONN_ERR
 
 // control ids
 const ID_TAB: isize = 300;
@@ -146,6 +147,17 @@ const ID_BATCH_CLEAR: isize = 53;
 const BATCH_IDS: [isize; 4] = [ID_BATCH_LBL, ID_BATCH_CONN, ID_BATCH_DEL, ID_BATCH_CLEAR];
 const IID_NONSCRIPTABLE5: u128 = 0x4F6996D5_D7B1_412C_B0FF_063718566907;
 const TIMER_RESIZE: usize = 1;
+const TIMER_CONNECT: usize = 2;
+const TIMER_FAILS: usize = 3; // failures that arrive together are shown in one box
+const TIMER_NET: usize = 4; // checks whether the network address changed
+// same layout as the Windows COPYDATASTRUCT (the WM_COPYDATA payload)
+#[repr(C)]
+struct CopyData { dw_data: usize, cb_data: u32, lp_data: *mut c_void }
+const PBT_RESUME_SUSPEND: usize = 0x0007; // WM_POWERBROADCAST wparam: resumed from sleep
+const PBT_RESUME_AUTO: usize = 0x0012; // watchdog: the control must connect within CONNECT_TIMEOUT_MS
+const CONNECT_TIMEOUT_MS: u32 = 15000;
+// failures found off the UI thread: (session id, message), picked up by WM_CONNECT_FAIL
+static CONN_ERR: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
 // gateway dialog ids
 const CREDSRC: [i32; 4] = [4, 0, 1, 5]; // allow-later, password, smartcard, access token(cookie)
 
@@ -295,24 +307,68 @@ impl IDispatch_Impl for Sink_Impl {
     }
 }
 
+// names for the common Remote Desktop disconnect codes (Microsoft's primary table); unknown codes show the number only
 fn reason_text(c: i32) -> String {
-    match c {
-        0 => "no error".into(),
-        1 => "disconnected locally".into(),
-        2 => "logged off by user".into(),
-        3 => "disconnected by server".into(),
-        260 => "DNS lookup failed".into(),
-        264 => "connection timed out".into(),
-        516 => "unable to connect to remote computer".into(),
-        520 => "host not found".into(),
-        772 => "socket send failed".into(),
-        1288 => "internal error (DNS)".into(),
-        2308 => "socket closed".into(),
-        2823 => "account locked out / logon restriction".into(),
-        2825 => "NLA required, authentication failed".into(),
-        3335 => "requires NLA, check credentials".into(),
-        n => format!("code {n}"),
-    }
+    let t = match c {
+        0 => "no error",
+        1 => "disconnected locally",
+        2 => "logged off by user",
+        3 => "session ended by server or network",
+        260 => "computer name not found (DNS)",
+        262 => "not enough memory on this PC",
+        264 => "connection not established in time",
+        266 => "smart card service not running",
+        516 => "cannot connect: remote access off, PC off, or not on the network",
+        522 => "smart card reader not detected",
+        772 => "connection lost due to network error",
+        778 => "no smart card inserted",
+        1030 => "security error prevented the connection",
+        1032 => "computer name has invalid characters",
+        1796 => "cannot connect to the remote computer",
+        1800 => "console session already in use",
+        2055 => "check user name, domain and password",
+        2056 => "licensing error on the remote computer",
+        2308 => "connection lost (network problem)",
+        2311 => "server certificate is not trusted",
+        2312 => "licensing timed out",
+        2567 => "user name does not exist",
+        2820 => "error prevented the connection",
+        2822 => "data encryption error ended the session",
+        2823 => "user account disabled",
+        2825 => "remote computer requires NLA, which this PC could not use",
+        3079 => "logon restricted (time of day)",
+        3080 => "decompression failure",
+        3335 => "account locked (too many attempts)",
+        3337 => "security policy requires a password prompt",
+        3590 => "FIPS encryption level not supported",
+        3591 => "user account expired",
+        3592 => "could not reconnect to the session",
+        3593 => "Restricted Administration mode not supported",
+        3847 => "password expired",
+        3848 => "credentials cannot be sent to the remote computer",
+        4103 => "logon time restricted by administrator",
+        4104 => "not enough video memory on this PC",
+        4359 => "logon limited to certain computers",
+        4615 => "password must be changed before first logon",
+        4871 => "logon type restricted",
+        5127 => "Kerberos user-to-user sign-in required",
+        6919 => "certificate expired or invalid (check the clock)",
+        7431 => "time difference prevents verifying the computer",
+        8711 => "smart card locked",
+        9479 => "could not reconnect to applications",
+        9732 => "client and server versions do not match",
+        50331649 => "user name or password not valid",
+        50331660 => "gateway address unreachable or wrong",
+        50331661 => "gateway temporarily unavailable",
+        50331669 => "user name or password not valid",
+        50331672 => "gateway ended the connection",
+        50331673 => "gateway administrator ended the connection",
+        50331681 => "password expired or must be changed",
+        50331698 => "session ended: no input from user",
+        50331699 => "session time limit reached",
+        _ => "",
+    };
+    if t.is_empty() { format!("code {c}") } else { format!("{t} (code {c})") }
 }
 
 // ================= state, config =================
@@ -388,6 +444,8 @@ struct Session {
     cp: Option<IConnectionPoint>,
     cookie: u32,
     server: String,
+    user: String,
+    via_gw: bool,       // connected through an RD gateway
     dynres: bool,       // false with multimon
     last: (i32, i32),   // size last sent to the server
     retries: u8,
@@ -436,6 +494,51 @@ fn sys_exe(name: &str) -> std::path::PathBuf {
     let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
     let dir = if n == 0 || n >= b.len() { "C:\\Windows\\System32".into() } else { String::from_utf16_lossy(&b[..n]) };
     std::path::Path::new(&dir).join(name)
+}
+
+// ================= log file: one file per day in %APPDATA%\rusty-mstsc\logs, 14 days kept (times are UTC) =================
+fn log_dir() -> std::path::PathBuf { cfg_path().parent().map(|p| p.join("logs")).unwrap_or_default() }
+// civil date from days since 1970-01-01
+fn ymd(days: u64) -> (u64, u64, u64) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y as u64, m, d)
+}
+fn log_line(msg: &str) {
+    use std::io::Write;
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let secs = now_secs();
+    let (y, m, d) = ymd(secs / 86400);
+    let path = dir.join(format!("rusty-mstsc-{y:04}-{m:02}-{d:02}.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let t = secs % 86400;
+        let _ = writeln!(f, "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC  {msg}", t / 3600, t / 60 % 60, t % 60);
+    }
+}
+// deletes log files not written for 14 days
+fn prune_logs() {
+    let Ok(rd) = std::fs::read_dir(log_dir()) else { return };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(14 * 86400);
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("rusty-mstsc-") && name.ends_with(".log")) { continue; }
+        if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff) { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+// the address this PC uses for outside traffic (no packets are sent); it changes when the network changes
+fn primary_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| { s.connect("192.0.2.1:9")?; s.local_addr() })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "none".into())
 }
 
 fn cfg_path() -> std::path::PathBuf {
@@ -506,7 +609,17 @@ fn cfg_save() {
         o += &format!("gw={}|{}|{}|{}|{}|{}\n", g.mode, clean_field(&g.host), g.logon, g.bypass as i32, g.share as i32, tok);
         o
     });
-    let _ = std::fs::write(cfg_path(), s);
+    // written to a temporary file, flushed, then renamed over config.txt: a crash mid-save keeps the old file
+    let path = cfg_path();
+    let tmp = path.with_extension("txt.tmp");
+    let saved = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(s.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if saved.is_err() { log_line("could not save config.txt"); }
 }
 // ================= UI helpers =================
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
@@ -1076,8 +1189,8 @@ unsafe fn build_rdp(h: HWND, launch: bool) -> String {
 unsafe fn rdp_save(h: HWND, as_new: bool) {
     let g = ST.with(|s| s.borrow().gw.clone());
     if g.mode == 1 && g.logon == 3 {
-        let r = MessageBoxW(Some(h),
-            w!("The Gateway Access Token will not be saved to the .rdp file.\n\nYou must enter it again each time you connect."),
+        let r = msg_box(Some(h),
+            &HSTRING::from("The Gateway Access Token will not be saved to the .rdp file.\n\nYou must enter it again each time you connect."),
             w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONINFORMATION);
         if r == IDCANCEL { return; }
     }
@@ -1255,7 +1368,7 @@ unsafe fn on_update_avail(h: HWND) {
         return;
     }
     let msg = format!("rusty-mstsc {} is available (current {}).\n\nDownload and install now? The app will restart.", ver, env!("CARGO_PKG_VERSION"));
-    let r = MessageBoxW(Some(h), &HSTRING::from(msg), w!("rusty-mstsc update"), MB_YESNO | MB_ICONINFORMATION);
+    let r = msg_box(Some(h), &HSTRING::from(msg), w!("rusty-mstsc update"), MB_YESNO | MB_ICONINFORMATION);
     if r == IDYES {
         ST.with(|s| s.borrow_mut().tried = ver.clone());
         cfg_save();
@@ -1280,6 +1393,18 @@ unsafe extern "system" fn sess_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
         WM_TIMER if w.0 == TIMER_RESIZE => {
             let _ = KillTimer(Some(h), TIMER_RESIZE);
             resize_session(h);
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER_CONNECT => {
+            let _ = KillTimer(Some(h), TIMER_CONNECT);
+            let Some((id, rdp, server, via_gw)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.win == h)
+                .map(|x| (x.id, x.rdp.clone(), x.server.clone(), x.via_gw))) else { return LRESULT(0) };
+            if rdp.get_i32("Connected") != 1 {
+                let what = if via_gw { "the gateway".to_string() } else { server.clone() };
+                CONN_ERR.lock().unwrap().push((id, format!("No response from {what} within {} s", CONNECT_TIMEOUT_MS / 1000)));
+                let main = ST.with(|s| s.borrow().main);
+                let _ = PostMessageW(Some(main), WM_CONNECT_FAIL, WPARAM(id as usize), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -1349,7 +1474,19 @@ unsafe fn make_host(parent: HWND) -> Option<(HWND, Disp)> {
 // remembers a connection: the recent-servers history always, the device list only when save_dev is set
 unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str, save_dev: bool) {
     let ui = if save_dev { ui_string(h) } else { String::new() };
-    let friendly = if save_dev { clean_field(text(h, ID_FRIENDLY).trim()) } else { String::new() };
+    let mut friendly = if save_dev { clean_field(text(h, ID_FRIENDLY).trim()) } else { String::new() };
+    if save_dev && friendly.is_empty() {
+        // another entry already uses this computer name: this one gets a friendly name; the computer name is not changed
+        let edit_i = EDIT_IDX.with(|e| e.get());
+        let dup = ST.with(|s| s.borrow().devices.iter().enumerate()
+            .any(|(i, d)| Some(i) != edit_i && d.name.eq_ignore_ascii_case(server) && !d.user.eq_ignore_ascii_case(user)));
+        if dup {
+            let label = if user.is_empty() { server.to_string() } else { format!("{user} @ {server}") };
+            friendly = clean_field(&label);
+            set_text(h, ID_FRIENDLY, &friendly);
+            set_status(h, "Same computer name as another entry: a friendly name was added to tell them apart");
+        }
+    }
     let (fcred, fgw) = (FORM_CRED.with(|c| c.get()), FORM_GW.with(|c| c.get()));
     let cri = if save_dev && fcred == CRED_INLINE { inline_cred_string(h) } else { String::new() };
     let gwi = if save_dev && fgw == GW_INLINE { inline_gw_string(h) } else { String::new() };
@@ -1359,7 +1496,7 @@ unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str, save_dev: bool) 
         let (fc, fg) = (FORM_CRED.with(|c| c.get()), FORM_GW.with(|c| c.get()));
         if save_dev {
             let edit = EDIT_IDX.with(|e| e.get()).filter(|&i| i < st.devices.len());
-            let pos = edit.or_else(|| st.devices.iter().position(|d| d.name.eq_ignore_ascii_case(server)));
+            let pos = edit.or_else(|| st.devices.iter().position(|d| same_device(d, server, user)));
             match pos {
                 Some(i) => {
                     let d = &mut st.devices[i];
@@ -1390,6 +1527,175 @@ unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str, save_dev: bool) 
     set_text(h, ID_SERVER, server);
 }
 
+// quick test: does the name resolve, and does the port accept a TCP connection within 3 s?
+fn reach_check(host: &str, port: u16, gateway: bool) -> std::result::Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let (what, name_err) = if gateway { ("gateway", "Gateway name not found") } else { ("host", "Host name not found") };
+    let addrs: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
+        Ok(a) => a.collect(),
+        Err(_) => return Err(format!("{name_err}: {host}")),
+    };
+    if addrs.is_empty() { return Err(format!("{name_err}: {host}")); }
+    let mut last = String::new();
+    for a in &addrs {
+        match std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(3)) {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("Cannot reach {what} {host}:{port} ({last})"))
+}
+
+thread_local! {
+    static CHOICE: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static CHOICE_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static DIALOGS: std::cell::Cell<u32> = std::cell::Cell::new(0); // open modal dialogs; failure box waits while > 0
+    static FAILS: RefCell<Vec<(String, String, String)>> = RefCell::new(vec![]); // (server, user, message) waiting for the box
+    static NET_IP: RefCell<Option<String>> = RefCell::new(None); // last outside-facing address, for change detection
+}
+
+// system message box; counts as an open dialog, so the failure box waits for it
+unsafe fn msg_box(owner: Option<HWND>, text: &HSTRING, caption: PCWSTR, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    DIALOGS.with(|c| c.set(c.get() + 1));
+    let r = MessageBoxW(owner, text, caption, style);
+    DIALOGS.with(|c| c.set(c.get() - 1));
+    r
+}
+
+// window procedure of the failure box: a button or the X closes it and records the choice
+unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_COMMAND => {
+            let b = (w.0 & 0xffff) as isize;
+            if (10..20).contains(&b) {
+                CHOICE.with(|c| c.set((b - 10) as usize));
+                finish_choice(d);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => { finish_choice(d); LRESULT(0) }
+        WM_CTLCOLORSTATIC => match hdr_color(w, l) { Some(r) => r, None => DefWindowProcW(d, m, w, l) },
+        _ => DefWindowProcW(d, m, w, l),
+    }
+}
+unsafe fn finish_choice(d: HWND) {
+    CHOICE_DONE.with(|c| c.set(true));
+    let _ = DestroyWindow(d);
+}
+
+// modal box: a message and up to three buttons; returns the index of the button pressed (the last one if closed)
+unsafe fn choice_dialog(main: HWND, title: &str, body: &str, buttons: &[&str]) -> usize {
+    let hi = GetModuleHandleW(None).unwrap();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(choice_proc), hInstance: hi.into(), lpszClassName: w!("RmChoice"),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default()
+    };
+    RegisterClassW(&wc); // 2nd call fails harmlessly
+    let t = WS_TABSTOP.0;
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    let lines = body.lines().count().max(1) as i32;
+    let by = 14 + 17 * lines + 14; // button row, under the text
+    let mut rc = RECT { left: 0, top: 0, right: sc(440), bottom: sc(by + 26 + 14) };
+    let _ = AdjustWindowRect(&mut rc, style, false);
+    let mut mr = RECT::default();
+    let _ = GetWindowRect(main, &mut mr);
+    let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmChoice"), &HSTRING::from(title), style,
+        mr.left + sc(30), mr.top + sc(40), rc.right - rc.left, rc.bottom - rc.top,
+        Some(main), None, Some(hi.into()), None).unwrap();
+    mk(d, "STATIC", body, 0, 14, 14, 412, 17 * lines + 4, 9);
+    let n = buttons.len() as i32;
+    for (i, b) in buttons.iter().enumerate() {
+        let x = 440 - 14 - (n - i as i32) * 120 + 10;
+        mk(d, "BUTTON", *b, if i == 0 { 1 | t } else { t }, x, by, 110, 26, 10 + i as isize);
+    }
+    CHOICE.with(|c| c.set(buttons.len() - 1)); // closing the box counts as the last button
+    CHOICE_DONE.with(|c| c.set(false));
+    DIALOGS.with(|c| c.set(c.get() + 1));
+    let _ = EnableWindow(main, false);
+    let _ = ShowWindow(d, SW_SHOW);
+    let _ = SetFocus(Some(dget(d, 10)));
+    let mut msg = MSG::default();
+    while !CHOICE_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
+        if !IsDialogMessageW(d, &msg).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = EnableWindow(main, true);
+    let _ = SetForegroundWindow(main);
+    DIALOGS.with(|c| c.set(c.get() - 1));
+    CHOICE.with(|c| c.get())
+}
+
+// one line of advice for a failure message
+fn fail_hint(msg: &str) -> &'static str {
+    if msg.starts_with("Gateway name not found") { "Check the gateway name, and that VPN or DNS works." }
+    else if msg.starts_with("Cannot reach gateway") || msg.contains("gateway address unreachable") { "Check the gateway name, and that port 443 is open." }
+    else if msg.contains("gateway") { "Gateway error: check its name, your sign-in and access token." }
+    else if msg.starts_with("Host name not found") { "Check the name, and that VPN or DNS works." }
+    else if msg.contains("refused") { "Remote Desktop may be off, or the port wrong." }
+    else if msg.starts_with("Cannot reach") { "The computer may be off, or a firewall blocks it." }
+    else if msg.starts_with("No response") { "Port open, but no session: check NLA or certificate." }
+    else if msg.starts_with("Disconnected") || msg.starts_with("Fatal") { "Connection lost: check the network, then Retry." }
+    else { "Check the connection settings, then Retry." }
+}
+
+// two devices can share a computer name with different users: a device is identified by both
+fn same_device(d: &Device, server: &str, user: &str) -> bool {
+    d.name.eq_ignore_ascii_case(server) && d.user.eq_ignore_ascii_case(user)
+}
+
+// one box for all failures that arrive together; each line names the computer and user
+unsafe fn show_failures(h: HWND) {
+    let fails: Vec<(String, String, String)> = FAILS.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    if fails.is_empty() { return; }
+    show_main(h);
+    let body = fails.iter().map(|(server, user, msg)| {
+        let who = if user.is_empty() { server.clone() } else { format!("{server} ({user})") };
+        format!("{who}\r\n{msg}\r\n{}", fail_hint(msg))
+    }).collect::<Vec<_>>().join("\r\n\r\n");
+    let title = if fails.len() == 1 { "Connection failed" } else { "Connections failed" };
+    match choice_dialog(h, title, &body, &["Retry", "Edit connection", "Close"]) {
+        0 => {
+            for (server, user, _) in &fails { retry_device(h, server, user); }
+        }
+        1 if fails.len() == 1 => edit_device(h, &fails[0].0, &fails[0].1),
+        1 => set_view(h, 2), // several failed: show the device list
+        _ => {}
+    }
+}
+
+// connect again to a saved device with its saved settings; a typed-in connection uses the form as it is
+unsafe fn retry_device(h: HWND, server: &str, user: &str) {
+    let dev = ST.with(|s| s.borrow().devices.iter().find(|d| same_device(d, server, user)).cloned());
+    if let Some(d) = dev {
+        EDIT_IDX.with(|e| e.set(None));
+        set_check(h, ID_SAVECONN, false);
+        apply_device(h, &d);
+    }
+    connect(h);
+}
+
+// open the failed device for editing; a typed-in connection goes to the form
+unsafe fn edit_device(h: HWND, server: &str, user: &str) {
+    let idx = ST.with(|s| s.borrow().devices.iter().position(|d| same_device(d, server, user)));
+    match idx {
+        Some(i) => edit_index(h, i),
+        None => set_view(h, 0),
+    }
+}
+
+// a connection that did not work: close it and queue the message; failures that arrive together share one box
+unsafe fn connect_failed(h: HWND, id: u32, msg: String) {
+    let Some((server, user)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == id).map(|x| (x.server.clone(), x.user.clone()))) else { return };
+    disconnect(h, id);
+    set_status(h, &msg);
+    log_line(&format!("failed: {server} as '{user}': {msg}"));
+    FAILS.with(|f| f.borrow_mut().push((server, user, msg)));
+    SetTimer(Some(h), TIMER_FAILS, 1200, None);
+}
+
 unsafe fn connect(h: HWND) {
     let server = text(h, ID_SERVER).trim().to_string();
     if server.is_empty() { set_status(h, "Enter computer name"); return; }
@@ -1399,6 +1705,7 @@ unsafe fn connect(h: HWND) {
     // remember the connection; the device list only when the checkbox is on
     let user_now = form_cred(h).map(|c| c.user).unwrap_or_default();
     remember(h, &server, &user_now, if gw.mode == 1 { gw.host.trim() } else { "" }, checked(h, ID_SAVECONN));
+    log_line(&format!("connect {server} as '{user_now}'"));
     let admin = ST.with(|s| s.borrow().admin);
     if gw.mode == 1 && gw.host.trim().is_empty() { set_status(h, "Enter the gateway server name"); return; }
     if gw.mode == 1 && gw.logon == 3 && gw.token.trim().is_empty() { set_status(h, "Enter the gateway access token"); return; }
@@ -1509,13 +1816,40 @@ unsafe fn connect(h: HWND) {
             if let Ok(c) = cp.Advise(&unk) { cookie = c; cp_out = Some(cp); }
         }
     }
+    // without the event connection the app would never learn of a failed connection: refuse to connect
+    let sink_ok = cp_out.is_some();
+    if !sink_ok {
+        ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
+            server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0 }));
+        connect_failed(h, id, "Cannot receive events from the RDP control; not connecting".into());
+        return;
+    }
     ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
-        server: server.clone(), dynres: !multimon, last: (0, 0), retries: 0 }));
+        server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0 }));
     update_cred_btns(h);
     match rdp.call("Connect") {
         Ok(_) => {
             let _ = ShowWindow(sess, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
-            let _ = ShowWindow(h, SW_MINIMIZE); // restore it from the taskbar to open another session
+            // the launcher stays as it is; the new session takes the focus
+            let _ = SetForegroundWindow(sess);
+            SetTimer(Some(sess), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None);
+            SetTimer(Some(h), TIMER_NET, 5000, None);
+            {
+                // the gateway (port 443) when one is used, otherwise the computer: tested while the control connects
+                let (sid, main) = (id, h.0 as isize);
+                let target = if gw.mode == 1 {
+                    (gw.host.trim().to_string(), 443u16, true)
+                } else {
+                    let (hh, pp) = split_port(&server);
+                    (hh, pp.unwrap_or(3389), false)
+                };
+                std::thread::spawn(move || {
+                    if let Err(e) = reach_check(&target.0, target.1, target.2) {
+                        CONN_ERR.lock().unwrap().push((sid, e));
+                        unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_CONNECT_FAIL, WPARAM(sid as usize), LPARAM(0)); }
+                    }
+                });
+            }
             let msg = if failed.is_empty() { format!("Connecting to {server}") } else { format!("Not applied: {}", failed.join(", ")) };
             set_status(h, &msg);
         }
@@ -1605,7 +1939,7 @@ unsafe fn list_delete(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
     let name = ST.with(|s| s.borrow().devices[i].name.clone());
     let msg = HSTRING::from(format!("Remove \"{name}\" from the device list?\n\nSaved passwords are kept."));
-    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    if msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.devices.remove(i);
@@ -1664,7 +1998,7 @@ unsafe fn batch_delete(h: HWND) {
     let n = idx.len();
     if n == 0 { return; }
     let msg = HSTRING::from(format!("Delete {n} devices?\n\nTheir saved settings are removed. Saved passwords are kept."));
-    if MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    if msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
     idx.sort_unstable_by(|a, b| b.cmp(a)); // highest index first, so the lower ones stay valid
     ST.with(|s| {
         let mut s = s.borrow_mut();
@@ -1795,6 +2129,7 @@ unsafe fn form_dialog(main: HWND, title: &str, fields: Vec<Field>, required: &[u
     form_relayout(d);
     FORM_DONE.with(|c| c.set(false));
     FORM_OUT.with(|o| *o.borrow_mut() = None);
+    DIALOGS.with(|c| c.set(c.get() + 1));
     let _ = EnableWindow(main, false);
     let _ = ShowWindow(d, SW_SHOW);
     let _ = SetFocus(Some(dget(d, FORM_ID))); // first field
@@ -1806,6 +2141,7 @@ unsafe fn form_dialog(main: HWND, title: &str, fields: Vec<Field>, required: &[u
             DispatchMessageW(&msg);
         }
     }
+    DIALOGS.with(|c| c.set(c.get() - 1));
     let _ = EnableWindow(main, true);
     let _ = SetForegroundWindow(main);
     FORM_OUT.with(|o| o.borrow_mut().take())
@@ -1863,7 +2199,7 @@ unsafe extern "system" fn form_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     let missing = required.into_iter().find(|&i| dtext(d, FORM_ID + i as isize).trim().is_empty());
                     if let Some(i) = missing {
                         let label = FORM_FIELDS.with(|f| f.borrow()[i].label.clone());
-                        MessageBoxW(Some(d), &HSTRING::from(format!("{label} is required.")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
+                        msg_box(Some(d), &HSTRING::from(format!("{label} is required.")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
                         let _ = SetFocus(Some(dget(d, FORM_ID + i as isize)));
                         return LRESULT(0);
                     }
@@ -1900,7 +2236,7 @@ unsafe fn form_values(d: HWND) -> Vec<String> {
     out
 }
 unsafe fn ask_yes_no(h: HWND, msg: &str) -> bool {
-    MessageBoxW(Some(h), &HSTRING::from(msg), w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) == IDYES
+    msg_box(Some(h), &HSTRING::from(msg), w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) == IDYES
 }
 
 // ---- editors ----
@@ -2051,7 +2387,7 @@ unsafe fn close_session(h: HWND, win: HWND) {
         .map(|x| (x.id, x.rdp.clone(), x.server.clone()))) else { return };
     if rdp.get_i32("Connected") == 1 {
         let msg = HSTRING::from(format!("Disconnect from {server}?\n\nPrograms keep running on the remote computer."));
-        if MessageBoxW(Some(win), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return; }
+        if msg_box(Some(win), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return; }
     }
     disconnect(h, id);
     set_status(h, "Idle");
@@ -2062,23 +2398,25 @@ unsafe fn confirm_exit(h: HWND) -> bool {
     if n == 0 { return true; }
     show_main(h); // box must be visible even if launcher is minimized
     let msg = HSTRING::from(format!("{n} active session(s). Disconnect all and close?"));
-    MessageBoxW(Some(h), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK
+    msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK
 }
 
 unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
-    let Some((win, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == sid)
-        .map(|x| (x.win, x.server.clone()))) else { return };
+    let Some((win, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == sid).map(|x| (x.win, x.server.clone()))) else { return };
     match ev {
         // 3 LoginComplete, 5 EnterFullScreen, 6 LeaveFullScreen
-        3 | 5 | 6 => { SetTimer(Some(win), TIMER_RESIZE, 600, None); }
+        3 | 5 | 6 => {
+            if ev == 3 { log_line(&format!("logged in to {server}")); }
+            SetTimer(Some(win), TIMER_RESIZE, 600, None);
+        }
         4 | 10 => {
-            disconnect(h, sid);
             let msg = if ev == 4 { format!("Disconnected: {}", reason_text(arg)) } else { format!("Fatal error: {arg}") };
-            set_status(h, &msg);
-            // main window may be minimized behind other sessions: show errors
+            log_line(&format!("disconnected {server}: {msg}"));
             if ev == 10 || arg > 3 {
-                show_main(h);
-                MessageBoxW(Some(h), &HSTRING::from(format!("{server}\n\n{msg}")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
+                connect_failed(h, sid, msg); // closes the session and offers Retry
+            } else {
+                disconnect(h, sid);
+                set_status(h, &msg);
             }
         }
         _ => {}
@@ -2087,8 +2425,12 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
 
 // ================= command line: [file.rdp] [/v:host[:port]] [/f] [/admin] =================
 unsafe fn apply_cli(h: HWND) {
+    apply_args(h, std::env::args().skip(1).collect());
+}
+// arguments: [file.rdp] [/v:host[:port]] [/f] [/admin]; also used when a second launch hands over its arguments
+unsafe fn apply_args(h: HWND, args: Vec<String>) {
     let (mut file, mut server, mut full, mut admin) = (None, None, false, false);
-    for a in std::env::args().skip(1) {
+    for a in args {
         let l = a.to_ascii_lowercase();
         if l.starts_with("/v:") { server = Some(a[3..].to_string()); }
         else if l == "/f" { full = true; }
@@ -2125,6 +2467,16 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_UPDATE_READY => { apply_update(h); LRESULT(0) }
         WM_UPDATE_FAIL => { set_status(h, "Update failed (download or checksum)"); LRESULT(0) }
         WM_SESS_CLOSE => { close_session(h, HWND(w.0 as *mut c_void)); LRESULT(0) }
+        WM_CONNECT_FAIL => {
+            let id = w.0 as u32;
+            let msg = { let mut v = CONN_ERR.lock().unwrap(); v.iter().position(|(i, _)| *i == id).map(|p| v.remove(p).1) };
+            // only a session that is still not connected fails; a late result for a working one is ignored
+            if let Some(msg) = msg {
+                let connected = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == id).map(|x| x.rdp.get_i32("Connected") == 1));
+                if connected == Some(false) { connect_failed(h, id, msg); }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if confirm_exit(h) { persist(h); let _ = DestroyWindow(h); }
             LRESULT(0)
@@ -2193,6 +2545,49 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_TIMER if w.0 == TIMER_FAILS => {
+            let _ = KillTimer(Some(h), TIMER_FAILS);
+            if DIALOGS.with(|c| c.get()) > 0 {
+                SetTimer(Some(h), TIMER_FAILS, 500, None); // a dialog is open: check again shortly
+            } else {
+                show_failures(h);
+            }
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            // a second launch sent its arguments, one per line
+            let cds = &*(l.0 as *const CopyData);
+            let bytes = std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize);
+            let args: Vec<String> = String::from_utf8_lossy(bytes).split('\n').filter(|a| !a.is_empty()).map(|a| a.to_string()).collect();
+            apply_args(h, args);
+            show_main(h);
+            LRESULT(1)
+        }
+        WM_POWERBROADCAST if w.0 == PBT_RESUME_AUTO || w.0 == PBT_RESUME_SUSPEND => {
+            // after sleep each session gets the connection check again; one that is not connected offers Retry
+            log_line("resumed from sleep");
+            let wins: Vec<HWND> = ST.with(|s| s.borrow().sessions.iter().map(|x| x.win).collect());
+            for sw in wins { SetTimer(Some(sw), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None); }
+            LRESULT(1)
+        }
+        WM_TIMER if w.0 == TIMER_NET => {
+            if ST.with(|s| s.borrow().sessions.is_empty()) {
+                let _ = KillTimer(Some(h), TIMER_NET);
+            } else {
+                let now = primary_ip();
+                let changed = NET_IP.with(|n| {
+                    let mut n = n.borrow_mut();
+                    let before = n.replace(now.clone());
+                    before.is_some_and(|prev| prev != now)
+                });
+                if changed {
+                    log_line(&format!("network address changed to {now}"));
+                    let wins: Vec<HWND> = ST.with(|s| s.borrow().sessions.iter().map(|x| x.win).collect());
+                    for sw in wins { SetTimer(Some(sw), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None); }
+                }
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => { disconnect_all(h); PostQuitMessage(0); LRESULT(0) }
         _ => DefWindowProcW(h, m, w, l),
     }
@@ -2215,7 +2610,20 @@ unsafe fn bring_to_front(h: HWND) {
 fn main() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // one launcher at a time: a second start hands its arguments to the running one and exits
+        let _single = CreateMutexW(None, true, w!("Local\\rusty-mstsc-single"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(hw) = FindWindowW(w!("RustyMstsc"), PCWSTR::null()) {
+                let args: String = std::env::args().skip(1).collect::<Vec<_>>().join("\n");
+                let cds = CopyData { dw_data: 1, cb_data: args.len() as u32, lp_data: args.as_ptr() as *mut c_void };
+                SendMessageW(hw, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const CopyData as isize)));
+                let _ = ShowWindow(hw, SW_RESTORE);
+            }
+            return Ok(());
+        }
         cfg_load();
+        prune_logs();
+        log_line("started");
         sweep_temps();
         let dc = GetDC(None);
         DPI.store(GetDeviceCaps(Some(dc), LOGPIXELSX).max(96), std::sync::atomic::Ordering::Relaxed);
@@ -2777,14 +3185,19 @@ unsafe fn show_tile_menu(h: HWND) {
 }
 
 // copy of the selected device, with "(copy)" added to its name
+// duplicate: the copy keeps the computer name; "(copy)" goes into its friendly name
+// (the friendly name is taken from the computer name when the original has none)
 unsafe fn dup_device(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let mut d = s.devices[i].clone();
-        d.name = format!("{} (copy)", d.name);
+        let base = if d.friendly.trim().is_empty() { d.name.clone() } else { d.friendly.clone() };
+        d.friendly = clean_field(&format!("{base} (copy)"));
         d.fav = false;
+        d.last = 0;
         s.devices.push(d);
+        s.devices.len() - 1
     });
     cfg_save();
     refresh_list(h);
@@ -2954,6 +3367,10 @@ unsafe fn save_connection(h: HWND) {
 // Edit on a device: opens the connection form with all of the device's settings
 unsafe fn device_edit(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
+    edit_index(h, i);
+}
+// open device i on the General tab for editing
+unsafe fn edit_index(h: HWND, i: usize) {
     let d = ST.with(|s| s.borrow().devices[i].clone());
     let back = cur_view();
     let _ = SendMessageW(ctl(h, ID_TAB), TCM_SETCURSEL, Some(WPARAM(0)), None);
