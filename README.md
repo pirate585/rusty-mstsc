@@ -143,6 +143,19 @@ On launch, the app reads the recent releases in `pirate585/rusty-mstsc` (up to 3
 
 Builds installed before this change check only the latest release. Those builds are not offered a macOS release while the newest release is Windows-only, so install the new build once to get the fuller check.
 
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| Cmd+N | New device (or credential or gateway on those tabs) |
+| Cmd+F | Focus search |
+| Cmd+, | Defaults for new devices |
+| Cmd+A | Select all devices in the list |
+| Delete / Backspace | Delete the selection (asks first) |
+| Enter | Connect the selection |
+| Escape | Clear the selection |
+| Cmd-click / Shift-click | Toggle one / select a range |
+
 ### Known limitations
 
 - Apple Silicon only.
