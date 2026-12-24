@@ -1,11 +1,28 @@
 # rusty-mstsc
 
-A lightweight Remote Desktop client written in Rust, with GUI support for Gateway Access Token authentication. This repository contains two versions:
+A lightweight Remote Desktop client written in Rust, with GUI support for Gateway Access Token authentication. It keeps a list of devices, saved credentials and RD gateways, and connects through the Windows RDP control (mstscax) or, for gateway access-token logon, the built-in `mstsc.exe`. This repository contains two versions:
 
 - **Windows** (source in the repository root): wraps Microsoft's built-in RDP ActiveX control (`mstscax`), so it connects with the same protocol and features as the standard Remote Desktop Connection (`mstsc.exe`), in a single small executable with no installer.
 - **macOS** (source in [`macos/`](macos/)): uses FreeRDP 3.16.0 with its SDL3 client, packaged as a `rusty-mstsc.app`.
 
 rusty-mstsc is an independent project and is not affiliated with or endorsed by Microsoft.
+
+## Features
+
+- Device list with friendly names, favourites (heart icon), search, sorting by name, time or manual order
+- Double-click to connect; multi-select connect; right-click menu
+- Saved credentials and RD gateways, each with a last-modified time
+- Per-device display, resource and experience settings (resolution, colour depth, multi-monitor, redirection, performance options)
+- Credentials and gateway settings can be typed in for a single connection, or saved
+- Session window with resize support and automatic reconnect option
+- Optional update check against GitHub releases
+- Updates: checks GitHub releases once at each launch and asks before installing. See [Windows updates](#windows-updates).
+
+## Requirements
+
+- Windows 10 or 11
+- Rust toolchain (stable) with the MSVC target
+- Remote Desktop client components (`mstsc.exe`, `mstscax.dll`) — included with Windows
 
 ## Downloads
 
@@ -14,28 +31,7 @@ Pre-built files are on the [Releases](https://github.com/pirate585/rusty-mstsc/r
 - Windows: `rusty-mstsc.exe`
 - macOS (Apple Silicon): `rusty-mstsc-<version>-macos-arm64.dmg` or `.zip`, each with a `.sha256` checksum file
 
----
-
-## Windows
-
-### Features
-
-- **Connection:** enter a computer name, user name and password, or pick from the last 15 servers.
-- **Display:** choose a resolution from 640×480 up to 1920×1080, or full screen. Multi-monitor support and color depth (15, 16, 24 or 32 bit) are available.
-- **Local resources:** audio playback location, Windows key handling, and redirection of printers, clipboard, drives and smart cards.
-- **Performance:** connection-speed presets and individual toggles for desktop background, font smoothing, composition, window dragging, animations and visual styles. Persistent bitmap caching and automatic reconnect are included.
-- **RD Gateway:** automatic detection, manual gateway settings, or no gateway. Gateway Access Token logons are supported.
-- **Credentials:** optionally save credentials to Windows Credential Manager, in the same `TERMSRV/<host>` entry mstsc uses.
-- **RDP files:** open and save `.rdp` files.
-- **Updates:** checks GitHub releases once at each launch and asks before installing. See [Windows updates](#windows-updates).
-
-### Requirements
-
-- Windows 10 or later
-- Rust toolchain with the MSVC target (`x86_64-pc-windows-msvc`)
-- Visual Studio Build Tools (or Visual Studio) with the C++ workload, which provides the MSVC linker
-
-### Build
+## Build
 
 ```powershell
 git clone https://github.com/pirate585/rusty-mstsc.git
@@ -43,46 +39,65 @@ cd rusty-mstsc
 cargo build --release
 ```
 
-The executable is written to `target\release\rusty-mstsc.exe`. The build embeds `app.manifest` so the interface uses Common Controls v6 visual styles.
+The executable is written to `target\release\rusty-mstsc.exe`.
 
-### Usage
+## Usage
 
-1. Run `rusty-mstsc.exe`.
-2. Enter the computer name and, optionally, a user name and password on the **General** tab.
-3. Adjust display, local resource, experience and advanced options on the other tabs. Use **Advanced → Settings…** to configure an RD Gateway.
-4. Click **Connect**. The remote session opens in its own window. Closing it returns you to the main window.
+Start the program and use the sidebar:
 
-Use **Save**, **Save As…** and **Open…** on the **General** tab to store or load settings as `.rdp` files.
+| Button | Shows |
+|---|---|
+| Favourites | Devices marked with the heart |
+| Devices | All saved devices (the start page) |
+| Credentials | Saved user names and passwords |
+| Gateways | Saved RD gateway settings |
 
-If the RD Gateway uses an access token, the session is started by `mstsc.exe` instead, because `mstscax` does not support tokens. The token is not written to saved `.rdp` files and must be entered again each time.
+Click **New** to add a connection. Fill in the computer name and, if needed, a friendly name, credential and gateway. **Save** stores the device; **Connect** connects. Tick **Save this connection when connecting** to save the device at the same time as connecting. Press **Esc** to cancel editing.
 
-### Configuration
+### Command line
 
-Settings are stored in `%APPDATA%\rusty-mstsc\config.txt`. It is created automatically, and the file is updated when you connect or change gateway settings.
+```
+rusty-mstsc [file.rdp] [/v:host[:port]] [/f] [/admin]
+```
 
-| Key | Purpose |
-| --- | --- |
-| `hist=server\|user\|gateway` | Recent connections, up to 15. |
-| `gw=mode\|host\|logon\|bypass\|share\|token` | Last RD Gateway settings. The token is encrypted with DPAPI for the current Windows user. |
-| `update=owner/repo` | GitHub repository to check for updates. Set to `off` to disable checks. A full URL that returns GitHub release JSON also works. |
-| `sign=<SHA-256 thumbprint>` | Certificate used by `rdpsign.exe` to sign temporary `.rdp` files for token-mode launches. |
+| Argument | Meaning |
+|---|---|
+| `file.rdp` | Open the file and connect |
+| `/v:host[:port]` | Connect to this host, using its saved settings if it is known |
+| `/f` | Full screen |
+| `/admin` | Connect to the administrative (console) session |
 
-Saved passwords are encrypted with DPAPI and can only be read by the same Windows user on the same machine.
+## Configuration
 
-### Windows updates
+Settings are stored in `%APPDATA%\rusty-mstsc\config.txt`. Passwords and gateway access tokens are encrypted with Windows DPAPI for the current Windows user, so they cannot be read on another account or machine.
 
-On each launch, rusty-mstsc queries the latest release in `pirate585/rusty-mstsc` (or the repository set by `update=`). If the release is newer than the running version, it asks whether to download and install it. Nothing is downloaded without your confirmation.
+Optional keys:
 
-A release is picked up when it:
+| Key | Meaning |
+|---|---|
+| `update=owner/repo` | GitHub repository to check for updates (default: `pirate585/rusty-mstsc`). A full URL returning GitHub release JSON is also accepted. |
+| `sign=<SHA-256 thumbprint>` | Certificate thumbprint used to sign temporary `.rdp` files with `rdpsign.exe`, so mstsc does not show the "unknown publisher" warning |
 
-- is not a draft or pre-release,
-- has a tag such as `v0.2.0`,
-- includes an `.exe` asset, and
-- optionally includes a `.sha256` asset containing the SHA-256 hash of the `.exe`. If present, the download is verified against it before installation.
+Do not edit the encrypted values by hand.
 
-Installation replaces the running executable and restarts the app.
+## Updates
 
----
+On start-up the app checks the configured repository for a newer release. If one is found, it asks before downloading. The release must contain an `.exe` asset and a `.sha256` asset. The download is checked against the SHA-256 value before the app replaces itself and restarts.
+
+**Limitation:** the checksum comes from the same release as the program, so it does not prove who published the build. Code signing is not yet verified.
+
+## Security notes
+
+- Passwords and gateway tokens are DPAPI-encrypted. Any program running as the same Windows user can still decrypt them.
+- A gateway access token must be written in plain text to a temporary `.rdp` file that mstsc reads. The file is deleted after about 20 seconds, and any leftover temporary files are removed the next time the app starts.
+- The default server-authentication setting is "Warn me".
+- Drive redirection is off by default.
+- Values written to `.rdp` and `config.txt` files have line breaks and separator characters removed.
+
+## Known limitations
+
+- The General tab layout (fixed rows, greyed-out unused fields) has not been tested on every Windows display scaling setting.
+- Updates are not verified by code signature.
 
 ## macOS
 
