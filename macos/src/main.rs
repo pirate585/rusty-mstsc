@@ -2062,7 +2062,12 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([940.0, 600.0])
             .with_min_inner_size([760.0, 440.0])
-            .with_title("rusty-mstsc"),
+            .with_title("rusty-mstsc")
+            .with_icon(std::sync::Arc::new(egui::IconData {
+                rgba: include_bytes!("../assets/icon-256.rgba").to_vec(),
+                width: 256,
+                height: 256,
+            })),
         ..Default::default()
     };
     eframe::run_native("rusty-mstsc", opts, Box::new(|cc| { apply_theme(&cc.egui_ctx); Ok(Box::new(App::new())) }))

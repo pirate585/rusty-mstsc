@@ -133,6 +133,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/freerdp" "$APP/Contents/
 cp target/release/rusty-mstsc "$APP/Contents/MacOS/"
 cp "$BIN" "$HELPER/MacOS/"
 cp "$VENDOR/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE"
+cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 FBIN="$HELPER/MacOS/$(basename "$BIN")"
 cat > "$HELPER/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -176,6 +177,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleDisplayName</key><string>rusty-mstsc</string>
 <key>CFBundleIdentifier</key><string>org.pirate585.rusty-mstsc</string>
 <key>CFBundleExecutable</key><string>rusty-mstsc</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleVersion</key><string>$VER</string>
 <key>CFBundleShortVersionString</key><string>$VER</string>
 <key>CFBundlePackageType</key><string>APPL</string>
