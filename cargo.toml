@@ -10,6 +10,9 @@ path = "src/main.rs"
 [dependencies]
 windows-core = "0.61"
 
+[build-dependencies]
+winres = "0.1"
+
 [dependencies.windows]
 version = "0.61"
 features = [
