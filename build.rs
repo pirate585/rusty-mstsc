@@ -5,6 +5,11 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}\\app.manifest", d);
         println!("cargo:rerun-if-changed=app.manifest");
-		println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=build.rs");
+        // embed the app icon (resource 1): used for the exe in Explorer and the window icons
+        println!("cargo:rerun-if-changed=app.ico");
+        let mut res = winres::WindowsResource::new();
+        res.set_icon("app.ico");
+        res.compile().expect("failed to embed app.ico");
     }
 }

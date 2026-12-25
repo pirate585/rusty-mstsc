@@ -71,8 +71,6 @@ const ID_VIEW_DEV: isize = 42;
 const ID_LIST: isize = 43;
 const ID_DEV_FAV: isize = 44;
 const ID_DEV_DEL: isize = 45;
-const ID_DEV_UP: isize = 46;
-const ID_DEV_DOWN: isize = 47;
 const ID_SORT: isize = 48;
 // stage 4: credentials and gateways
 const ID_DEV_EDIT: isize = 54;
@@ -119,7 +117,7 @@ const ID_M_EDIT: isize = 75;
 const ID_M_BCONN: isize = 76;
 const ID_M_BDEL: isize = 77;
 const ID_M_BCLR: isize = 78;
-const SINGLE_IDS: [isize; 5] = [ID_DEV_FAV, ID_DEV_DEL, ID_DEV_UP, ID_DEV_DOWN, ID_DEV_EDIT];
+const SINGLE_IDS: [isize; 3] = [ID_DEV_FAV, ID_DEV_DEL, ID_DEV_EDIT];
 const LIST_UI: [isize; 4] = [ID_SEARCH, ID_HEAD, ID_SORT, ID_LIST];
 const FORM_ID: isize = 500; // first control id of the form dialog; field i uses FORM_ID + i
 const GW_LOGON: [&str; 6] = ["Allow me to select later", "Ask for password", "Smart card or Windows Hello for Business", "Gateway Access Token", "Use the selected existing credential", "User name and password"];
@@ -425,15 +423,16 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-// list order: by name, by last connected, or manual (Move up / Move down)
+// list order: by name or by last connected
 #[derive(Clone, Copy, PartialEq)]
-enum SortBy { Name, Time, Manual }
+enum SortBy { Name, Time }
 impl SortBy {
     fn code(self) -> &'static str {
-        match self { SortBy::Name => "name", SortBy::Time => "time", SortBy::Manual => "manual" }
+        match self { SortBy::Name => "name", SortBy::Time => "time" }
     }
+    // older config files may still say "manual"; those fall back to name order
     fn from_code(s: &str) -> SortBy {
-        match s { "time" => SortBy::Time, "manual" => SortBy::Manual, _ => SortBy::Name }
+        match s { "time" => SortBy::Time, _ => SortBy::Name }
     }
 }
 
@@ -1864,7 +1863,6 @@ fn shown_devices(s: &State, view: u8) -> Vec<usize> {
     match s.sort_by {
         SortBy::Name => idx.sort_by_key(|&i| device_title(&s.devices[i]).to_lowercase()),
         SortBy::Time => idx.sort_by_key(|&i| std::cmp::Reverse(s.devices[i].last)),
-        SortBy::Manual => {}
     }
     idx
 }
@@ -1949,23 +1947,6 @@ unsafe fn list_delete(h: HWND) {
     refresh_hist(h);
     refresh_list(h);
     set_status(h, "Device removed");
-}
-
-// swaps the selected device with its neighbour (manual order only)
-unsafe fn list_move(h: HWND, up: bool) {
-    let manual = ST.with(|s| s.borrow().view == 2 && s.borrow().sort_by == SortBy::Manual);
-    if !manual { return; }
-    let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
-    let j = if up {
-        match i.checked_sub(1) { Some(j) => j, None => return }
-    } else { i + 1 };
-    let n = ST.with(|s| s.borrow().devices.len());
-    if j >= n { return; }
-    ST.with(|s| s.borrow_mut().devices.swap(i, j));
-    cfg_save();
-    refresh_list(h);
-    let row = ST.with(|s| s.borrow().shown.iter().position(|&x| x == j));
-    if let Some(r) = row { select_only(h, r); }
 }
 
 // ================= multi-select and the batch bar (stage 3) =================
@@ -2347,12 +2328,12 @@ unsafe fn saved_delete(h: HWND) {
 
 // device settings: which saved credential and gateway the selected device uses
 
-// Favorite / Remove / Move up buttons do different things on the saved lists
+// Add / Delete buttons do different things on the saved lists
 unsafe fn btn_new(h: HWND) { if cur_view() >= 3 { saved_add(h) } else { new_connection(h) } }
 unsafe fn btn_del(h: HWND) { if cur_view() >= 3 { saved_delete(h) } else { list_delete(h) } }
 
 unsafe fn sort_changed(h: HWND) {
-    let by = match csel(h, ID_SORT) { 1 => SortBy::Time, 2 => SortBy::Manual, _ => SortBy::Name };
+    let by = match csel(h, ID_SORT) { 1 => SortBy::Time, _ => SortBy::Name };
     ST.with(|s| s.borrow_mut().sort_by = by);
     cfg_save();
     refresh_list(h);
@@ -2462,6 +2443,13 @@ unsafe fn apply_args(h: HWND, args: Vec<String>) {
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_CREATE => { ST.with(|s| s.borrow_mut().main = h); create_controls(h); LRESULT(0) }
+        WM_SIZE => { if w.0 != SIZE_MINIMIZED as usize { layout_main(h); } LRESULT(0) }
+        WM_GETMINMAXINFO => {
+            let (mw, mh) = main_min_size();
+            let mmi = &mut *(l.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize = POINT { x: mw, y: mh };
+            LRESULT(0)
+        }
         WM_RDP_EVENT => { on_event(h, (w.0 >> 16) as u32, (w.0 & 0xffff) as i32, l.0 as i32); LRESULT(0) }
         WM_UPDATE_AVAIL => { on_update_avail(h); LRESULT(0) }
         WM_UPDATE_READY => { apply_update(h); LRESULT(0) }
@@ -2505,8 +2493,6 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 ID_VIEW_DEV => set_view(h, 2),
                 ID_DEV_FAV => btn_new(h),
                 ID_DEV_DEL => btn_del(h),
-                ID_DEV_UP => list_move(h, true),
-                ID_DEV_DOWN => list_move(h, false),
                 ID_DEV_EDIT => btn_edit(h),
                 ID_VIEW_CRED => set_view(h, 3),
                 ID_VIEW_GW => set_view(h, 4),
@@ -2632,6 +2618,7 @@ fn main() -> Result<()> {
         let hi = GetModuleHandleW(None)?;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc), hInstance: hi.into(), lpszClassName: w!("RustyMstsc"),
+            hIcon: LoadIconW(Some(hi.into()), PCWSTR(1 as *const u16)).unwrap_or_default(), // app.ico (resource 1)
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             ..Default::default()
@@ -2639,13 +2626,14 @@ fn main() -> Result<()> {
         RegisterClassW(&wc);
         let swc = WNDCLASSW {
             lpfnWndProc: Some(sess_proc), hInstance: hi.into(), lpszClassName: w!("RmSession"),
+            hIcon: LoadIconW(Some(hi.into()), PCWSTR(1 as *const u16)).unwrap_or_default(), // same icon for remote sessions
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassW(&swc);
         // fixed-size dialog look, client 408x500
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = main_style();
         let mut rc = RECT { left: 0, top: 0, right: sc(580), bottom: sc(676) };
         let _ = AdjustWindowRect(&mut rc, style, false);
         // Ask Windows for the usable screen area (excludes the taskbar)
@@ -2989,22 +2977,56 @@ unsafe fn create_list_controls(h: HWND) {
     mk(h, "STATIC", "Saved Devices", 0, 166, 34, 400, 18, ID_HEAD);
     mk(h, "EDIT", "", t, 166, 57, 204, 22, ID_SEARCH);
     let c = mk(h, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 380, 56, 190, 120, ID_SORT);
-    let sel = ST.with(|s| match s.borrow().sort_by { SortBy::Name => 0, SortBy::Time => 1, SortBy::Manual => 2 });
-    combo_fill(c, &["Device name", "Last connected", "Manual"], sel);
+    let sel = ST.with(|s| match s.borrow().sort_by { SortBy::Name => 0, SortBy::Time => 1 });
+    combo_fill(c, &["Device name", "Last connected"], sel);
     // the tile grid
     mk(h, "RmTiles", "", WS_VSCROLL.0, 166, 90, 404, 316, ID_LIST);
-    // buttons for a single device or a saved item
-    mk(h, "BUTTON", "New", t, 166, 418, 90, 24, ID_DEV_FAV);
-    mk(h, "BUTTON", "Edit", t, 262, 418, 90, 24, ID_DEV_EDIT);
-    mk(h, "BUTTON", "Remove", t, 358, 418, 90, 24, ID_DEV_DEL);
-    mk(h, "BUTTON", "Move up", t, 454, 418, 90, 24, ID_DEV_UP);
-    mk(h, "BUTTON", "Move down", t, 166, 448, 90, 24, ID_DEV_DOWN);
-    // batch bar, for two or more selected
-    mk(h, "STATIC", "", 0, 166, 422, 90, 18, ID_BATCH_LBL);
-    mk(h, "BUTTON", "Connect", t, 262, 418, 90, 24, ID_BATCH_CONN);
-    mk(h, "BUTTON", "Delete", t, 358, 418, 90, 24, ID_BATCH_DEL);
-    mk(h, "BUTTON", "Clear selection", t, 454, 418, 110, 24, ID_BATCH_CLEAR);
+    // function buttons along the bottom row (where Connect used to be), for one device or a saved item
+    mk(h, "BUTTON", "Add", t, 166, 620, 90, 26, ID_DEV_FAV);
+    mk(h, "BUTTON", "Edit", t, 262, 620, 90, 26, ID_DEV_EDIT);
+    mk(h, "BUTTON", "Delete", t, 358, 620, 90, 26, ID_DEV_DEL);
+    // batch bar, for two or more selected; same bottom row
+    mk(h, "STATIC", "", 0, 166, 422, 224, 18, ID_BATCH_LBL);
+    mk(h, "BUTTON", "Connect", t, 166, 620, 90, 26, ID_BATCH_CONN);
+    mk(h, "BUTTON", "Delete", t, 262, 620, 90, 26, ID_BATCH_DEL);
+    mk(h, "BUTTON", "Clear selection", t, 358, 620, 110, 26, ID_BATCH_CLEAR);
     for id in LIST_UI.into_iter().chain(SINGLE_IDS).chain(BATCH_IDS) { let _ = ShowWindow(ctl(h, id), SW_HIDE); }
+    layout_main(h);
+}
+
+// the main window: resizable and maximisable, with the first size as its minimum
+fn main_style() -> WINDOW_STYLE {
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME
+}
+
+// outer size of the first window (the smallest it may be dragged to)
+unsafe fn main_min_size() -> (i32, i32) {
+    let mut rc = RECT { left: 0, top: 0, right: sc(580), bottom: sc(676) };
+    let _ = AdjustWindowRect(&mut rc, main_style(), false);
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+// the lists stretch with the window: the tile grid grows, while the buttons, status and link stay at the bottom
+unsafe fn layout_main(h: HWND) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(h, &mut rc);
+    let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
+    let place = |id: isize, x: i32, y: i32, w: i32, hh: i32| { let _ = MoveWindow(ctl(h, id), x, y, w, hh, true); };
+    // heading, search and sort follow the top edge and the right edge
+    place(ID_HEAD, sc(166), sc(34), cw - sc(176), sc(18));
+    place(ID_SEARCH, sc(166), sc(57), sc(204), sc(22));
+    place(ID_SORT, cw - sc(200), sc(56), sc(190), sc(120));
+    // the tile grid fills the space down to the button row
+    place(ID_LIST, sc(166), sc(90), cw - sc(176), ch - sc(154));
+    // one row of function buttons, with the batch label just above it
+    let row = ch - sc(56);
+    place(ID_BATCH_LBL, sc(166), ch - sc(88), sc(224), sc(18));
+    for (id, x, w) in [(ID_DEV_FAV, 166, 90), (ID_DEV_EDIT, 262, 90), (ID_DEV_DEL, 358, 90),
+        (ID_BATCH_CONN, 166, 90), (ID_BATCH_DEL, 262, 90), (ID_BATCH_CLEAR, 358, 110)] {
+        place(id, sc(x), row, sc(w), sc(26));
+    }
+    place(ID_STATUS, sc(166), ch - sc(24), sc(224), sc(18));
+    place(ID_LINK, cw - sc(184), ch - sc(24), sc(164), sc(18));
 }
 
 // switch between the form (0) and the lists (1 favorites, 2 devices, 3 credentials, 4 gateways)
@@ -3026,8 +3048,8 @@ unsafe fn set_view(h: HWND, v: u8) {
     }
     if v != 0 { EDIT_IDX.with(|e| e.set(None)); }
     form_buttons(h);
-    // Connect is for the connection form and the device lists only
-    let _ = ShowWindow(ctl(h, ID_CONNECT), if v >= 3 { SW_HIDE } else { SW_SHOW });
+    // Connect button is for the connection form only; the device lists connect by double-click, Enter or the menu
+    let _ = ShowWindow(ctl(h, ID_CONNECT), if v == 0 { SW_SHOW } else { SW_HIDE });
     refresh_list(h);
 }
 
@@ -3070,10 +3092,6 @@ unsafe fn refresh_list(h: HWND) {
     let tiles = ctl(h, ID_LIST);
     let scroll = TILES.with(|t| t.borrow().scroll);
     set_tile_scroll(tiles, scroll);
-    // Move up / Move down only make sense for the manual order; "Edit..." is always there for saved items
-    let manual = view == 2 && ST.with(|s| s.borrow().sort_by == SortBy::Manual);
-    let _ = EnableWindow(ctl(h, ID_DEV_UP), manual);
-    let _ = EnableWindow(ctl(h, ID_DEV_DOWN), manual);
     refresh_form_combos(h);
     update_selection_ui(h);
 }
@@ -3097,31 +3115,13 @@ unsafe fn update_selection_ui(h: HWND) {
     show(ID_DEV_FAV, (devices && !multi) || saved);
     show(ID_DEV_EDIT, dev_single || saved);
     show(ID_DEV_DEL, dev_single || saved);
-    show(ID_DEV_UP, dev_single);
-    show(ID_DEV_DOWN, dev_single);
     for id in BATCH_IDS { show(id, multi); }
     show(ID_SORT, devices);
-    if saved {
-        set_text(h, ID_DEV_FAV, "Add...");
-        set_text(h, ID_DEV_EDIT, "Edit...");
-        set_text(h, ID_DEV_DEL, "Delete");
-    } else {
-        set_text(h, ID_DEV_FAV, "New");
-        set_text(h, ID_DEV_EDIT, "Edit");
-        set_text(h, ID_DEV_DEL, "Remove");
-    }
     if multi {
         set_text(h, ID_BATCH_LBL, &format!("{n} selected"));
         set_text(h, ID_BATCH_CONN, &format!("Connect {n}"));
         set_text(h, ID_BATCH_DEL, &format!("Delete {n}"));
     }
-}
-
-// one row only (used after moving a device)
-unsafe fn select_only(h: HWND, row: usize) {
-    TILES.with(|t| { let mut t = t.borrow_mut(); t.sel = vec![row]; t.anchor = Some(row); });
-    repaint_hwnd(ctl(h, ID_LIST));
-    update_selection_ui(h);
 }
 
 // every tile deselected
@@ -3155,7 +3155,7 @@ unsafe fn fav_row(h: HWND, row: usize) {
     refresh_list(h);
 }
 
-// the right-click and "..." menu; it acts on the selection
+// the right-click menu; it acts on the selection, with the same names as the buttons
 unsafe fn show_tile_menu(h: HWND) {
     let saved = cur_view() >= 3;
     let Ok(menu) = CreatePopupMenu() else { return };
@@ -3167,15 +3167,15 @@ unsafe fn show_tile_menu(h: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_M_BCLR as usize, w!("Clear selection"));
     } else if saved {
-        let _ = AppendMenuW(menu, MF_STRING, ID_M_EDIT as usize, w!("Edit..."));
-        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Delete..."));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_EDIT as usize, w!("Edit"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Delete"));
     } else {
         let _ = AppendMenuW(menu, MF_STRING, ID_M_CONN as usize, w!("Connect"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_M_CFG as usize, w!("Edit..."));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_CFG as usize, w!("Edit"));
         let _ = AppendMenuW(menu, MF_STRING, ID_M_FAV as usize, w!("Favorite"));
         let _ = AppendMenuW(menu, MF_STRING, ID_M_DUP as usize, w!("Duplicate"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Remove..."));
+        let _ = AppendMenuW(menu, MF_STRING, ID_M_DEL as usize, w!("Delete"));
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
