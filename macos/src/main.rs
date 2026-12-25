@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::TimeZone;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+// the 256 px app icon as raw RGBA: used for the sidebar logo and the window icon
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-256.rgba");
 const GITHUB_URL: &str = "https://github.com/pirate585/rusty-mstsc";
 const DEFAULT_UPDATE_SRC: &str = "pirate585/rusty-mstsc";
 // palette: warm paper, cobalt for structure, vermilion for signals
@@ -228,6 +230,7 @@ struct App {
     show_sessions: bool,
     edit_defaults: Option<Host>,
     defaults: Host,            // settings for new devices (saved in config.txt)
+    logo: Option<egui::TextureHandle>, // the app icon shown at the top of the sidebar
 }
 
 // macOS only lets the ACTIVE app hand focus to another app. sdl-freerdp is a background child, so its
@@ -408,10 +411,27 @@ fn install_update(page: &str, ver: &str) -> Result<PathBuf, String> {
     Ok(app)
 }
 
+// the Small..Full Screen slider: the theme's rail colour matches the card, so draw it with a visible rail and trail
+fn size_slider(ui: &mut egui::Ui, value: &mut u32) {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.slider_trailing_fill = true;
+        v.selection.bg_fill = ACCENT;
+        v.widgets.inactive.bg_fill = Color32::from_rgb(222, 214, 200);
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+        ui.add(egui::Slider::new(value, 0..=8).show_value(false));
+    });
+}
+
 // 1:05 or 1:02:05 for the time a session has been open
 fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+}
+
+// Escape closes a dialog; while a dropdown is open, Escape only closes the dropdown
+fn esc_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.memory(|m| m.any_popup_open())
 }
 
 // the theme: warm paper, cobalt for structure, vermilion for signals (favourites, selection, live sessions)
@@ -598,7 +618,7 @@ impl App {
             sessions: vec![], last_log: log_path(0), vault_saved: String::new(), vault_locked: false,
             pending_link: None,
             sort_by: SortBy::Name, sort_desc: false, shown_order: vec![],
-            multi: Default::default(), confirm_batch: None, band_origin: None, band_active: false, band_empty: false, dropped: None, show_sessions: false, edit_defaults: None, defaults: Host::default(),
+            multi: Default::default(), confirm_batch: None, band_origin: None, band_active: false, band_empty: false, dropped: None, show_sessions: false, edit_defaults: None, defaults: Host::default(), logo: None,
         };
         let mut lg = Legacy::default();
         a.cfg_load(&mut lg);
@@ -850,6 +870,8 @@ impl App {
         };
     }
     // reads a .rdp file into a new device (and a credential for its user name)
+    // kept for a future Import entry point; the header button was removed
+    #[allow(dead_code)]
     fn import_rdp(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("RDP files", &["rdp"]).pick_file() else { return };
         let Ok(b) = std::fs::read(&p) else { self.status = "Cannot read file".into(); return };
@@ -1218,8 +1240,9 @@ impl App {
             }
         }
         // "..." menu, top-right. Always present (fixed id) so an open menu is not closed by hover changes.
-        let mr = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-42.0, 8.0), egui::vec2(34.0, 22.0));
+        let mr = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-50.0, 8.0), egui::vec2(42.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().id_salt(("menu", i)).max_rect(mr), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend); // never wrap the dots onto a second line
             ui.menu_button("•••", |ui| self.host_menu(ui, i));
         });
         resp.context_menu(|ui| self.host_menu(ui, i));
@@ -1323,22 +1346,26 @@ impl App {
             });
             ui.add_space(4.0);
         }
-        // sort controls
+        // sort controls: each dropdown sits in the same fixed-height, centred strip so the two line up
         ui.horizontal(|ui| {
             ui.label("Sort by:");
             let mut key = self.sort_by;
-            egui::ComboBox::from_id_salt("sort_key").selected_text(key.label()).width(150.0).show_ui(ui, |ui| {
-                for k in [SortBy::Name, SortBy::Time, SortBy::Manual] { ui.selectable_value(&mut key, k, k.label()); }
-            });
-            if key != self.sort_by { self.sort_by = key; self.save_quiet(); }
             let mut desc = self.sort_desc;
-            ui.add_enabled_ui(self.sort_by != SortBy::Manual, |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(150.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("sort_key").selected_text(key.label()).width(150.0).show_ui(ui, |ui| {
+                    for k in [SortBy::Name, SortBy::Time, SortBy::Manual] { ui.selectable_value(&mut key, k, k.label()); }
+                });
+            });
+            let manual = self.sort_by == SortBy::Manual;
+            ui.allocate_ui_with_layout(egui::vec2(120.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if manual { ui.disable(); } // Manual order: Move up / Move down are used instead
                 egui::ComboBox::from_id_salt("sort_order")
                     .selected_text(if desc { "Descending" } else { "Ascending" }).width(120.0).show_ui(ui, |ui| {
                         ui.selectable_value(&mut desc, false, "Ascending");
                         ui.selectable_value(&mut desc, true, "Descending");
                     });
             });
+            if key != self.sort_by { self.sort_by = key; self.save_quiet(); }
             if desc != self.sort_desc { self.sort_desc = desc; self.save_quiet(); }
         });
         ui.add_space(4.0);
@@ -1550,16 +1577,19 @@ impl eframe::App for App {
             });
         });
 
+        if self.logo.is_none() {
+            let img = egui::ColorImage::from_rgba_unmultiplied([256, 256], ICON_RGBA);
+            self.logo = Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR));
+        }
+
         // left navigation
         egui::SidePanel::left("nav").exact_width(200.0).resizable(false)
             .frame(egui::Frame::default().fill(SIDEBAR).inner_margin(egui::Margin::same(14)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                    let p = ui.painter().clone();
-                    p.rect_filled(r, 7.0, ACCENT);
-                    p.rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(6.0, 7.0), egui::vec2(14.0, 3.0)), 1.5, Color32::WHITE);
-                    p.rect_filled(egui::Rect::from_min_size(r.min + egui::vec2(6.0, 12.5), egui::vec2(9.0, 3.0)), 1.5, SIGNAL);
+                    if let Some(logo) = &self.logo {
+                        ui.add(egui::Image::new((logo.id(), egui::vec2(26.0, 26.0))));
+                    }
                     ui.label(RichText::new("rusty-mstsc").size(16.0).strong().color(INK));
                 });
                 ui.add_space(20.0);
@@ -1599,9 +1629,6 @@ impl eframe::App for App {
                             Section::Gateways => self.open_gw_edit(None),
                             _ => self.open_host_edit(None),
                         }
-                    }
-                    if self.section == Section::Devices && ui.button("Import...").on_hover_text("Open a .rdp file").clicked() {
-                        self.import_rdp();
                     }
                     if matches!(self.section, Section::Devices | Section::Favorites) {
                         ui.add(egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("search_box")).hint_text("Search").desired_width(180.0));
@@ -1644,7 +1671,7 @@ impl eframe::App for App {
         // defaults for new devices (Cmd+,)
         if let Some(mut d) = self.edit_defaults.take() {
             let mut show = true;
-            let (mut save, mut cancel) = (false, false);
+            let (mut save, mut cancel) = (false, esc_pressed(ctx));
             egui::Window::new("Defaults for new devices").open(&mut show).collapsible(false).resizable(false)
                 .default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -1653,7 +1680,7 @@ impl eframe::App for App {
                     ui.label("Size");
                     ui.horizontal(|ui| {
                         ui.label("Small");
-                        ui.add(egui::Slider::new(&mut d.res, 0..=8).show_value(false));
+                        size_slider(ui, &mut d.res);
                         ui.label("Full Screen");
                     });
                     ui.checkbox(&mut d.multimon, "Use all my monitors for the remote session");
@@ -1757,7 +1784,7 @@ impl eframe::App for App {
                             ui.label("Choose the size of your remote desktop. Drag the slider all the way to the right to use the full screen.");
                             ui.horizontal(|ui| {
                                 ui.label("Small");
-                                ui.add(egui::Slider::new(&mut e.h.res, 0..=8).show_value(false));
+                                size_slider(ui, &mut e.h.res);
                                 ui.label("Large");
                             });
                             ui.label(if e.h.res >= 8 { "Full Screen".to_string() } else { format!("{} by {} pixels", RES[e.h.res as usize].0, RES[e.h.res as usize].1) });
@@ -1837,7 +1864,7 @@ impl eframe::App for App {
 
         // Credential editor
         if let Some(mut e) = self.edit_cred.take() {
-            let (mut save, mut cancel, mut open) = (false, false, true);
+            let (mut save, mut cancel, mut open) = (false, esc_pressed(ctx), true);
             egui::Window::new(if e.id.is_some() { "Edit Credential" } else { "Add Credential" })
                 .open(&mut open).collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1876,7 +1903,7 @@ impl eframe::App for App {
 
         // Gateway editor
         if let Some(mut e) = self.edit_gw.take() {
-            let (mut save, mut cancel, mut open) = (false, false, true);
+            let (mut save, mut cancel, mut open) = (false, esc_pressed(ctx), true);
             let creds = self.creds.clone();
             egui::Window::new(if e.id.is_some() { "Edit Gateway" } else { "Add Gateway" })
                 .open(&mut open).collapsible(false).resizable(false)
@@ -2064,7 +2091,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([760.0, 440.0])
             .with_title("rusty-mstsc")
             .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: include_bytes!("../assets/icon-256.rgba").to_vec(),
+                rgba: ICON_RGBA.to_vec(),
                 width: 256,
                 height: 256,
             })),
