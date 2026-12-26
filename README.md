@@ -80,6 +80,8 @@ Optional keys:
 
 Do not edit the encrypted values by hand.
 
+Logs are written to `%APPDATA%\rusty-mstsc\logs`, one file per day, and kept for 14 days. They include computer, user and gateway names, but never passwords or tokens.
+
 ## Updates
 
 On start-up the app checks the configured repository for a newer release. If one is found, it asks before downloading. The release must contain an `.exe` asset and a `.sha256` asset. The download is checked against the SHA-256 value before the app replaces itself and restarts.
@@ -89,9 +91,12 @@ On start-up the app checks the configured repository for a newer release. If one
 ## Security notes
 
 - Passwords and gateway tokens are DPAPI-encrypted. Any program running as the same Windows user can still decrypt them.
-- A gateway access token must be written in plain text to a temporary `.rdp` file that mstsc reads. The file is deleted after about 20 seconds, and any leftover temporary files are removed the next time the app starts.
+- A gateway access token is passed to the RDP control encrypted with DPAPI.
 - The default server-authentication setting is "Warn me".
 - Drive redirection is off by default.
+- A `.rdp` file cannot use a saved password unless its computer is already one of your devices with that credential, and it cannot turn off the server-authentication warning.
+- A gateway user name and password are placed in Windows Credential Manager for the RDP control, and removed when you sign out of Windows.
+- Windows DLLs are loaded from System32 only.
 - Values written to `.rdp` and `config.txt` files have line breaks and separator characters removed.
 
 ## Known limitations
