@@ -4,6 +4,8 @@ fn main() {
         let d = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}\\app.manifest", d);
+        // Windows DLLs are loaded from System32 only, never from the folder the exe is in (a planted dwmapi.dll, for example)
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rerun-if-changed=app.manifest");
         println!("cargo:rerun-if-changed=build.rs");
         // embed the app icon (resource 1): used for the exe in Explorer and the window icons
