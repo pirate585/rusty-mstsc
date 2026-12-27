@@ -14,7 +14,7 @@ command -v brew >/dev/null || { echo "Homebrew required on build machine"; exit 
 brew install cmake ninja pkg-config git sdl3 sdl3_ttf sdl3_image openssl@3 cjson dylibbundler >/dev/null
 
 # ---- 1. FreeRDP from source: channels compiled in (no dlopen addins), no X11/server/proxy ----
-if [ ! -f "$VENDOR/.stamp-nodialog-13" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
+if [ ! -f "$VENDOR/.stamp-nodialog-14" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
   rm -rf "$SRC"; mkdir -p "$SRC" "$VENDOR"
   git clone --depth 1 --branch "$FREERDP_REF" https://github.com/FreeRDP/FreeRDP.git "$SRC"
   # hide the SDL "Connecting..." popup (big-font window): make its show/raise calls no-ops
@@ -26,6 +26,10 @@ if [ ! -f "$VENDOR/.stamp-nodialog-13" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/de
   else
     echo "WARN: $DLG not found, popup NOT hidden. Run: grep -rln ConnectionDialog $SRC/client/SDL"
   fi
+  # the popup above is hidden, but after an error FreeRDP still waited 15 s for it before it exited. Do not wait.
+  DLGH="$SRC/client/SDL/SDL3/dialogs/sdl_connection_dialog.hpp"
+  perl -pi -e 's/timeoutMS = 15000/timeoutMS = 1/' "$DLGH"
+  grep -q "timeoutMS = 1)" "$DLGH" || echo "(error-wait patch did not match: check $DLGH)"
   # shrink the popup text: sdl_widget.cpp opens the UI font at 64pt. Tune with POPUP_PT=<pt> ./build-app.sh
   WID="$SRC/client/SDL/SDL3/dialogs/sdl_widget.cpp"
   POPUP_PT="${POPUP_PT:-14}"
@@ -119,7 +123,7 @@ HPP
   cmake --build "$SRC/b"
   cmake --install "$SRC/b"
   cp "$SRC/LICENSE" "$VENDOR/LICENSE"
-  touch "$VENDOR/.stamp-nodialog-13"
+  touch "$VENDOR/.stamp-nodialog-14"
 fi
 BIN="$(ls "$VENDOR"/bin/sdl*freerdp* | head -1)"
 
@@ -134,6 +138,7 @@ cp target/release/rusty-mstsc "$APP/Contents/MacOS/"
 cp "$BIN" "$HELPER/MacOS/"
 cp "$VENDOR/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp assets/FONT-LICENSES.txt "$APP/Contents/Resources/FONT-LICENSES.txt"
 FBIN="$HELPER/MacOS/$(basename "$BIN")"
 cat > "$HELPER/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

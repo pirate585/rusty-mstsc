@@ -1,6 +1,7 @@
 // rusty-mstsc for macOS: egui GUI + FreeRDP (sdl-freerdp) backend.
 // FreeRDP speaks MS-TSGU natively, incl. RD Gateway access token (PAA): /gateway:...,access-token:<TOKEN>
 // Secrets go to FreeRDP via /args-from:stdin (not visible in `ps`) and to the macOS Keychain (never to disk).
+mod ui; // the look and every screen
 use eframe::egui::{self, Color32, FontId, RichText};
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,29 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::TimeZone;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-// the 256 px app icon as raw RGBA: used for the sidebar logo and the window icon
+// the 256 px app icon as raw RGBA: used for the logo in the top bar and the window icon
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-256.rgba");
 const GITHUB_URL: &str = "https://github.com/pirate585/rusty-mstsc";
 const DEFAULT_UPDATE_SRC: &str = "pirate585/rusty-mstsc";
-// palette: warm paper, cobalt for structure, vermilion for signals
-const PAPER: Color32 = Color32::from_rgb(245, 242, 236);
-const SIDEBAR: Color32 = Color32::from_rgb(234, 228, 216);
-const CARD: Color32 = Color32::from_rgb(255, 253, 249);
-const EDGE: Color32 = Color32::from_rgb(222, 214, 200);
-const INK: Color32 = Color32::from_rgb(33, 29, 25);
-const MUTED: Color32 = Color32::from_rgb(128, 118, 105);
-const ACCENT: Color32 = Color32::from_rgb(29, 78, 137);
-const ACCENT_TINT: Color32 = Color32::from_rgb(220, 230, 243);
-const SIGNAL: Color32 = Color32::from_rgb(224, 96, 58);
-const LIVE: Color32 = Color32::from_rgb(46, 160, 98);
-// thumbnail colour pairs: (paper tint, wave colour)
-const THUMBS: [(Color32, Color32); 5] = [
-    (Color32::from_rgb(214, 226, 240), Color32::from_rgb(29, 78, 137)),
-    (Color32::from_rgb(242, 223, 210), Color32::from_rgb(224, 96, 58)),
-    (Color32::from_rgb(214, 234, 225), Color32::from_rgb(38, 120, 92)),
-    (Color32::from_rgb(234, 224, 240), Color32::from_rgb(112, 62, 140)),
-    (Color32::from_rgb(241, 235, 205), Color32::from_rgb(164, 120, 20)),
-];
 // credentials and gateways (with their passwords/tokens) live in ONE Keychain item, so macOS asks for access once
 const KC_SVC: &str = "rusty-mstsc";
 const KC_ACCT: &str = "secrets";
@@ -42,7 +24,6 @@ const SEP: char = '\u{1f}';
 
 const RES: [(u32, u32); 8] = [(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 1024), (1366, 768), (1600, 900), (1920, 1080)];
 const BPP: [u32; 4] = [15, 16, 24, 32];
-const COLORS: [&str; 4] = ["High Color (15 bit)", "High Color (16 bit)", "True Color (24 bit)", "Highest Quality (32 bit)"];
 const AUDIO: [&str; 3] = ["Play on this computer", "Play on remote computer", "Do not play"];
 const KEYB: [&str; 3] = ["On the local computer", "On the remote computer", "Only when using the full screen"];
 const PERF: [&str; 7] = [
@@ -64,20 +45,13 @@ const LOGON: [&str; 4] = ["Allow me to select later", "User name and password", 
 const CREDSRC: [i32; 4] = [4, 0, 5, 0]; // .rdp gatewaycredentialssource
 
 #[derive(Clone, Copy, PartialEq)]
-enum Section { Favorites, Devices, Credentials, Gateways }
+enum Section { Quick, Favorites, Devices, Credentials, Gateways, Settings }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { General, Display, Devices, Experience, Advanced }
-const TABS: [(Tab, &str); 5] = [
-    (Tab::General, "General"), (Tab::Display, "Display"), (Tab::Devices, "Devices & Audio"),
-    (Tab::Experience, "Experience"), (Tab::Advanced, "Advanced"),
-];
+enum Tab { Display, Resources, Experience, Advanced }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Del { Host(usize), Cred(u64), Gw(u64) }
-
-#[derive(Clone, Copy, PartialEq)]
-enum Link { HostCred, HostGw } // a credential/gateway being added from the Configure PC window
 
 // a saved login (secret: password, kept in the Keychain vault)
 #[derive(Clone, Default)]
@@ -174,11 +148,29 @@ impl Host {
     }
 }
 
-struct HostEdit { idx: Option<usize>, h: Host, tab: Tab }
+// the device editor; new_cred/new_gw: a credential/gateway typed in there, saved together with the device
+struct HostEdit { idx: Option<usize>, h: Host, tab: Tab, new_cred: bool, user: String, pass: String, new_gw: bool, gw: Gateway }
+impl HostEdit {
+    fn new(idx: Option<usize>, h: Host) -> Self {
+        HostEdit { idx, h, tab: Tab::Display, new_cred: false, user: String::new(), pass: String::new(), new_gw: false, gw: Gateway::default() }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Default)]
+enum QuickGw { #[default] None, Saved(u64), Manual }
+// session: Quick Connect's own display and redirection settings, separate from the defaults for new devices
+struct Quick { server: String, user: String, pass: String, gw: QuickGw, manual: Gateway, session: Host, tab: Tab }
 struct CredEdit { id: Option<u64>, c: Cred }
 struct GwEdit { id: Option<u64>, g: Gateway }
 
-struct CredPrompt { idx: usize, user: String, pass: String, need_gw: bool, gw_user: String, gw_pass: String, save: bool }
+// idx: the saved device; None for Quick Connect
+struct CredPrompt { host: Host, idx: Option<usize>, gw: Option<Gateway>, user: String, pass: String, need_gw: bool, gw_user: String, gw_pass: String, save: bool }
+
+impl CredPrompt {
+    fn ready(&self) -> bool {
+        let gw = !self.need_gw || (!self.gw_user.is_empty() && !self.gw_pass.is_empty() && !self.gw_user.contains(',') && !self.gw_pass.contains(','));
+        !self.user.trim().is_empty() && !self.pass.is_empty() && gw
+    }
+}
 
 // data from the old config/Keychain layout, converted once by migrate()
 #[derive(Default)]
@@ -190,7 +182,17 @@ struct Legacy {
     old_items: Vec<(&'static str, String)>,     // pre-vault Keychain items, deleted after migration
 }
 
-struct Session { child: Child, server: String, user: String, log: PathBuf, front_until: Option<Instant>, started: Instant, killed: bool }
+struct Session { child: Child, server: String, user: String, log: PathBuf, front_until: Option<Instant>, started: Instant, killed: bool, title: String, key: Option<HostKey>, gw: Option<(String, usize)>,
+    shown_at: Option<Instant>, // when the remote desktop appeared
+    hidden: bool }             // the user closed the Connecting dialog
+impl Session {
+    fn in_overlay(&self) -> bool {
+        !self.hidden && !self.killed && match self.shown_at {
+            Some(t) => t.elapsed() < Duration::from_millis(900),
+            None => self.started.elapsed() < Duration::from_secs(45), // stay out of the way if the start is not noticed
+        }
+    }
+}
 
 struct App {
     section: Section,
@@ -217,7 +219,6 @@ struct App {
     last_log: PathBuf,
     vault_saved: String,
     vault_locked: bool, // Keychain read failed: never overwrite the item
-    pending_link: Option<Link>, // set while a credential/gateway is added from the Configure PC window
     sort_by: SortBy,
     sort_desc: bool,
     shown_order: Vec<usize>, // devices in the order they are listed (used by Move up / Move down)
@@ -226,11 +227,18 @@ struct App {
     band_origin: Option<egui::Pos2>, // start of a drag-to-select rectangle
     band_active: bool,
     band_empty: bool, // the drag started on empty space, so a plain click there clears the selection
-    dropped: Option<String>,   // a session that ended unexpectedly; offers Reconnect
+    problems: Vec<Problem>,    // messages waiting to be shown as a dialog
+    explained: Arc<Mutex<Vec<Option<Problem>>>>, // results of explain() threads
+    checking: usize,           // explain() threads still running
     show_sessions: bool,
-    edit_defaults: Option<Host>,
+    quick: Quick,
+    tab: Tab,                  // open tab in Settings
+    theme: Option<bool>,       // the user's choice: dark or light; None = follow macOS
+    dark: bool,                // what is shown now
+    defaults_dirty: bool,
+    toast: Option<(String, Instant)>,
     defaults: Host,            // settings for new devices (saved in config.txt)
-    logo: Option<egui::TextureHandle>, // the app icon shown at the top of the sidebar
+    logo: Option<egui::TextureHandle>, // the app icon shown in the top bar
 }
 
 // macOS only lets the ACTIVE app hand focus to another app. sdl-freerdp is a background child, so its
@@ -295,17 +303,286 @@ fn host_of(server: &str) -> String {
 fn clean(s: &str) -> String {
     s.chars().map(|c| if c == SEP || c == '\n' || c == '\r' { ' ' } else { c }).collect()
 }
-fn log_path(slot: usize) -> PathBuf {
+// ---------- logs ----------
+// ~/Library/Logs/rusty-mstsc/rusty-mstsc-<date>.log holds everything of that day: one line per event, and one block
+// per session. While a session runs, FreeRDP writes to a file of its own in "active"; when it ends, that file is
+// added to the day's log as one block. So sessions that run at the same time do not mix.
+const LOG_DAYS: u64 = 7;
+fn log_dir() -> PathBuf {
     let d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Library/Logs/rusty-mstsc");
     let _ = std::fs::create_dir_all(&d);
-    d.join(if slot == 0 { "freerdp.log".to_string() } else { format!("freerdp-{}.log", slot + 1) })
+    d
 }
-// last few ERROR lines of the FreeRDP log (trimmed of timestamp/pid noise)
-fn tail_errors(p: &PathBuf) -> String {
-    let t = std::fs::read_to_string(p).unwrap_or_default();
-    let v: Vec<&str> = t.lines().filter(|l| l.contains("[ERROR]")).collect();
-    v[v.len().saturating_sub(3)..].iter().map(|l| l.splitn(2, "] [").nth(1).map(|x| format!("[{}", x)).unwrap_or_else(|| l.to_string()))
-        .collect::<Vec<_>>().join("\n")
+fn day_log() -> PathBuf { log_dir().join(format!("rusty-mstsc-{}.log", chrono::Local::now().format("%Y-%m-%d"))) }
+// the running session's own file; its name is the session's number, e.g. 20261227-143005
+fn session_file() -> PathBuf {
+    let d = log_dir().join("active");
+    let _ = std::fs::create_dir_all(&d);
+    let id = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    (1..).map(|n| d.join(if n == 1 { format!("{}.log", id) } else { format!("{}-{}.log", id, n) })).find(|p| !p.exists()).unwrap()
+}
+fn session_id(p: &std::path::Path) -> String { p.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
+fn log_append(p: &std::path::Path, text: &str) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _g = ONE_AT_A_TIME.lock();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        private_file(p);
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+// passwords and tokens must never be passed to this
+fn app_log(msg: &str) {
+    log_append(&day_log(), &format!("[{}] {}\n", chrono::Local::now().format("%H:%M:%S"), msg.replace('\n', " | ")));
+}
+fn file_session(p: &std::path::Path, foot: &str) {
+    let Ok(b) = std::fs::read(p) else { return };
+    let (id, bar) = (session_id(p), "=".repeat(24));
+    log_append(&day_log(), &format!("\n{bar} SESSION {id} {bar}\n{}\n\n{foot}{bar} END OF SESSION {id} {bar}\n\n", String::from_utf8_lossy(&b).trim_end()));
+    let _ = std::fs::remove_file(p);
+}
+// sessions that were still running when the app was closed: add them now, unless FreeRDP is still writing
+fn file_leftovers() {
+    let Ok(rd) = std::fs::read_dir(log_dir().join("active")) else { return };
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "log")).collect();
+    v.sort();
+    for p in v {
+        let busy = Command::new("lsof").arg("-t").arg(&p).output().is_ok_and(|o| !o.stdout.is_empty());
+        if !busy { file_session(&p, "rusty-mstsc was closed before this session ended.\n"); }
+    }
+}
+// delete logs not written to for LOG_DAYS days
+fn purge_logs(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().map_or(true, |x| x != "log") { continue; }
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(LOG_DAYS * 86400));
+        if m.is_file() && old { let _ = std::fs::remove_file(&p); }
+    }
+}
+fn newest_log() -> PathBuf {
+    std::fs::read_dir(log_dir()).ok().into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).unwrap_or_default()
+}
+fn os_version() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| Command::new("sw_vers").arg("-productVersion").output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|| "?".into()))
+}
+// the FreeRDP options for the log, with passwords and tokens left out
+fn redact(args: &[String]) -> String {
+    args.iter().map(|a| {
+        if a.starts_with("/p:") { return "/p:***".to_string(); }
+        if a.starts_with("/gateway:") {
+            let cut = [",u:", ",p:", ",access-token:"].iter().filter_map(|k| a.find(k)).min();
+            return cut.map_or(a.clone(), |i| format!("{},***", &a[..i]));
+        }
+        a.clone()
+    }).collect::<Vec<_>>().join(" ")
+}
+
+// ---------- why did a connection fail? ----------
+#[derive(Clone, PartialEq, Debug)]
+enum Net { Open, NotFound, Refused, NoReply, NoRoute }
+
+// "pc", "pc:3390", "[::1]:3390"
+fn split_port(s: &str, default: u16) -> (String, u16) {
+    let s = s.trim();
+    if let Some((h, rest)) = s.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        return (h.to_string(), rest.trim_start_matches(':').parse().unwrap_or(default));
+    }
+    if s.matches(':').count() == 1 {
+        if let Some((h, p)) = s.split_once(':') { return (h.to_string(), p.parse().unwrap_or(default)); }
+    }
+    (s.to_string(), default)
+}
+// look the name up and open a TCP connection (nothing is sent). Can take seconds: call it from a thread.
+fn probe(host: &str, port: u16) -> (Net, String) {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(a) => a.take(4).collect(),
+        Err(e) => return (Net::NotFound, format!("name lookup failed: {}", e)),
+    };
+    let (mut net, mut note) = (Net::NotFound, vec![]);
+    for a in addrs {
+        let t = Instant::now();
+        match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
+            Ok(_) => { note.push(format!("{} open ({} ms)", a, t.elapsed().as_millis())); return (Net::Open, note.join("; ")); }
+            Err(e) => {
+                let n = match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => Net::Refused,
+                    std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable => Net::NoRoute,
+                    _ => Net::NoReply,
+                };
+                note.push(format!("{} {}", a, e));
+                if net != Net::Refused { net = n; } // a refusal says the most
+            }
+        }
+    }
+    (net, note.join("; "))
+}
+
+struct Facts<'a> {
+    exit: Option<i32>, // FreeRDP's exit code; None = crashed or killed
+    log: &'a str,
+    server: &'a str,
+    gw: Option<(&'a str, usize)>, // gateway server, logon method
+    net: Option<Net>,             // result of probe(), once it has run
+}
+enum Verdict { Quiet, NeedProbe { gateway: bool }, Problem { lost: bool, text: String, hint: String, retry: bool } }
+
+// Exit codes and log texts are those of the bundled FreeRDP 3.16 (client/SDL/SDL3/sdl_freerdp.cpp).
+// A refused connection can show up there as a TLS or transport error, so network causes are decided by probe().
+const DESKTOP_SHOWN: &str = "Local framebuffer format"; // logged when the remote desktop is first drawn
+fn has(hay: &[u8], needle: &[u8]) -> bool { hay.windows(needle.len()).any(|w| w == needle) }
+fn diagnose(f: &Facts) -> Verdict {
+    let log = f.log;
+    let lost = log.contains(DESKTOP_SHOWN);
+    let problem = |text: String, hint: &str, retry: bool| Verdict::Problem { lost, text, hint: hint.into(), retry };
+    let last_word = |key: &str| log.rfind(key).map(|i| {
+        let s = &log[i..];
+        s[..s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(s.len())].to_string()
+    }).unwrap_or_default();
+    let pc = format!("PC \"{}\"", split_port(f.server, 0).0);
+    let gw = f.gw.map(|(h, _)| format!("Gateway \"{}\"", split_port(h, 0).0)).unwrap_or_default();
+
+    // the session ended normally, or the user closed it
+    let info = last_word("ERRINFO_");
+    match f.exit {
+        None => return problem("The remote desktop window stopped unexpectedly.".into(), "Open the log for details.", true),
+        Some(0 | 1 | 2 | 11) => return Verdict::Quiet,
+        Some(145) if !log.contains("freerdp_tcp_connect_multi") => return Verdict::Quiet,
+        Some(12..=32 | 128) => return problem("FreeRDP did not accept this device's settings.".into(), "Check the device under Configure. The log has the details.", false),
+        Some(136) => return problem("FreeRDP could not prepare the session on this Mac.".into(), "Check the Display and Devices settings under Configure. The log has the details.", true),
+        _ => {}
+    }
+    if info.ends_with("_BY_USER") { return Verdict::Quiet; }
+
+    // the server said why it ended or refused the session
+    let known = match info.as_str() {
+        "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION" => Some(("Your account connected to this PC from somewhere else.", "Only one connection per session is allowed.")),
+        "ERRINFO_IDLE_TIMEOUT" => Some(("The session was idle for too long and the PC ended it.", "Connect again to continue.")),
+        "ERRINFO_LOGON_TIMEOUT" => Some(("The session reached its time limit.", "Connect again to continue.")),
+        "ERRINFO_RPC_INITIATED_DISCONNECT" | "ERRINFO_RPC_INITIATED_LOGOFF" => Some(("The session was ended by an administrator or another program on the PC.", "")),
+        "ERRINFO_SERVER_DENIED_CONNECTION" => Some(("The PC refused the session.", "Ask the administrator whether new connections are allowed.")),
+        "ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES" => Some(("This account is not allowed to use Remote Desktop on the PC.", "Ask the administrator to add it to Remote Desktop Users.")),
+        "ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED" => Some(("The PC does not accept saved credentials.", "Ask the administrator about its sign-in policy.")),
+        "ERRINFO_OUT_OF_MEMORY" => Some(("The PC is out of memory.", "Try again later.")),
+        _ if info.starts_with("ERRINFO_LICENSE_") => Some(("The PC has a Remote Desktop licensing problem.", "Ask the administrator to check the licence server.")),
+        _ => None,
+    };
+    if let Some((t, h)) = known { return problem(t.into(), h, true); }
+
+    // "[nego_connect]: Failed to connect" = no connection to the PC yet, so with a gateway the gateway step failed
+    let at_gw = f.gw.is_some() && !lost && log.contains("[nego_connect]: Failed to connect");
+    if f.gw.is_some() {
+        let known = match last_word("E_PROXY_").as_str() {
+            "E_PROXY_TS_CONNECTFAILED" => Some((format!("{} works, but it cannot reach {}.", gw, pc), "Check the PC name, and that the PC is on.", true)),
+            "E_PROXY_NAP_ACCESSDENIED" => Some((format!("{} does not allow this account to connect.", gw), "Ask the gateway administrator for access.", false)),
+            "E_PROXY_RAP_ACCESSDENIED" => Some((format!("{} does not allow this account to reach {}.", gw, pc), "Ask the gateway administrator for access.", false)),
+            "E_PROXY_COOKIE_AUTHENTICATION_ACCESS_DENIED" | "E_PROXY_COOKIE_BADPACKET" =>
+                Some((format!("{} rejected the access token.", gw), "It may have expired. Update it under Gateways.", false)),
+            "E_PROXY_MAXCONNECTIONSREACHED" => Some((format!("{} has reached its connection limit.", gw), "Try again later.", true)),
+            "E_PROXY_SESSIONTIMEOUT" => Some((format!("{} ended the session because its time limit was reached.", gw), "Connect again to continue.", true)),
+            "E_PROXY_QUARANTINE_ACCESSDENIED" => Some((format!("{} blocked this computer because of its security policy.", gw), "Ask the gateway administrator.", false)),
+            _ => None,
+        };
+        if let Some((t, h, r)) = known { return problem(t, h, r); }
+    }
+
+    // sign-in
+    let code = f.exit.unwrap_or(0);
+    if at_gw {
+        let http = log.lines().rev().find(|l| l.contains("HTTP status: HTTP_STATUS_"))
+            .and_then(|l| l.rsplit_once('[')).and_then(|(_, n)| n.trim_end().trim_end_matches(']').parse::<u32>().ok()).unwrap_or(0);
+        if matches!(code, 132 | 134 | 154 | 155) || http == 401 {
+            return if f.gw.is_some_and(|(_, logon)| logon == 2) {
+                problem(format!("{} rejected the access token.", gw), "It may have expired. Update it under Gateways.", false)
+            } else {
+                problem(format!("{} rejected the user name or password.", gw), "Check the logon settings under Gateways.", false)
+            };
+        }
+        if http >= 500 {
+            return problem(format!("{} is reachable but has a problem (HTTP {}).", gw, http), "Try again later, or tell the gateway administrator.", true);
+        }
+        if http >= 400 || log.contains("RD Gateway does not support HTTP transport") {
+            return problem(format!("{} answered, but not as a Remote Desktop gateway.", gw), "Check the server name and port under Gateways.", false);
+        }
+    }
+    let login = match code {
+        132 | 134 | 154 => Some((format!("{} rejected the user name or password.", pc), "Check the credential for this device.")),
+        135 => Some(("The account is locked.".into(), "Wait a while, or ask the administrator to unlock it.")),
+        144 | 155 | 158 => Some((format!("This account is not allowed to sign in to {}.", pc), "Ask the administrator for Remote Desktop access.")),
+        148 | 152 => Some(("The password has probably expired.".into(), "Change it, then update the credential.")),
+        149 => Some(("The password must be changed before you can sign in.".into(), "Change it, then update the credential.")),
+        150 => Some(("No domain controller could be reached to check the sign-in.".into(), "Check your VPN connection.")),
+        151 | 153 => Some(("The account is disabled.".into(), "Ask the administrator.")),
+        156 => Some(("An account restriction blocks this sign-in.".into(), "The account may have no password or limited sign-in hours.")),
+        157 => Some(("The account has expired.".into(), "Ask the administrator.")),
+        159 => Some(("The user name or password is missing.".into(), "Check the credential for this device.")),
+        _ => None,
+    };
+    if let Some((t, h)) = login { return problem(t, h, false); }
+
+    let who = if at_gw { &gw } else { &pc };
+    if !lost && log.contains("certificate not trusted, aborting") {
+        return problem(format!("The certificate of {} is not trusted.", who), "Check the server name, or change \"If server authentication fails\" under Configure.", false);
+    }
+    if f.gw.is_some() && !at_gw && !lost {
+        return problem(format!("The gateway connected, but {} closed the connection.", pc), "Check that Remote Desktop is turned on there.", true);
+    }
+
+    // network
+    let Some(net) = &f.net else { return Verdict::NeedProbe { gateway: f.gw.is_some() } };
+    let who = if f.gw.is_some() { &gw } else { &pc };
+    let port = match f.gw { Some((h, _)) => split_port(h, 443).1, None => split_port(f.server, 3389).1 };
+    match net {
+        Net::NotFound => problem(format!("{} was not found.", who), "Check the name, and that your VPN or private access is connected.", true),
+        Net::NoRoute => problem(format!("There is no network path to {}.", who), "Check your network and VPN connection.", true),
+        Net::NoReply => problem(format!("{} did not respond on port {}.", who, port), "It may be off or behind a firewall, or your VPN may be disconnected.", true),
+        Net::Refused => problem(format!("{} refused the connection on port {}.", who, port),
+            if f.gw.is_some() { "The gateway service may be stopped, or the port is wrong." } else { "Remote Desktop may be turned off there, or the port is wrong." }, true),
+        Net::Open if lost => problem("The connection was lost.".into(), "The network may have been interrupted. You can connect again.", true),
+        Net::Open if matches!(code, 139 | 140) => problem(format!("{} was not found, but it is reachable now.", who), "Try again.", true),
+        Net::Open => problem(format!("{} accepted the connection, then dropped it.", who),
+            if f.gw.is_some() { "The gateway behind your VPN or proxy may be down, or this is not a Remote Desktop gateway." } else { "Check that Remote Desktop is turned on there." }, true),
+    }
+}
+
+// one message for the user; shown as a dialog, oldest first
+#[derive(Clone, PartialEq)]
+struct Problem { title: String, text: String, hint: String, log: Option<PathBuf>, retry: Option<HostKey> }
+type HostKey = (String, String, Option<u64>, Option<u64>); // name, friendly name, credential, gateway
+fn host_key(h: &Host) -> HostKey { (h.name.clone(), h.friendly.clone(), h.cred, h.gw) }
+
+// what is needed to explain a finished session (runs in a thread: the network check can take seconds)
+struct Ended { exit: Option<i32>, exit_text: String, server: String, title: String, gw: Option<(String, usize)>, log: PathBuf, key: Option<HostKey>, secs: String }
+fn explain(e: Ended) -> Option<Problem> {
+    let text = String::from_utf8_lossy(&std::fs::read(&e.log).unwrap_or_default()).into_owned();
+    let mut f = Facts { exit: e.exit, log: &text, server: &e.server, gw: e.gw.as_ref().map(|(h, l)| (h.as_str(), *l)), net: None };
+    let mut v = diagnose(&f);
+    let mut foot = format!("Ended: {} after {}, {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), e.secs, e.exit_text);
+    if let Verdict::NeedProbe { gateway } = v {
+        let (what, (h, p)) = match (&e.gw, gateway) { (Some((g, _)), true) => ("gateway", split_port(g, 443)), _ => ("PC", split_port(&e.server, 3389)) };
+        let (net, note) = probe(&h, p);
+        foot += &format!("Network check, {} {}:{}: {:?} ({})\n", what, h, p, net, note);
+        f.net = Some(net);
+        v = diagnose(&f);
+    }
+    let out = match v {
+        Verdict::Problem { lost, text, hint, retry } => {
+            foot += &format!("Cause shown: {} {}\n", text, hint);
+            let title = if lost { format!("Disconnected from {}", e.title) } else { format!("Can't connect to {}", e.title) };
+            Some(Problem { title, text, hint, log: Some(day_log()), retry: if retry { e.key } else { None } })
+        }
+        _ => None,
+    };
+    // move the session's messages into the day's log as one block
+    file_session(&e.log, &foot);
+    app_log(&format!("[session {}] {}: ended after {}, {}{}", session_id(&e.log), e.server, e.secs, e.exit_text, out.as_ref().map(|p| format!(": {}", p.text)).unwrap_or_default()));
+    out
 }
 fn open_url(u: &str) { let _ = Command::new("open").arg(u).spawn(); }
 fn curl_text(url: &str) -> Option<String> {
@@ -411,112 +688,10 @@ fn install_update(page: &str, ver: &str) -> Result<PathBuf, String> {
     Ok(app)
 }
 
-// the Small..Full Screen slider: the theme's rail colour matches the card, so draw it with a visible rail and trail
-fn size_slider(ui: &mut egui::Ui, value: &mut u32) {
-    ui.scope(|ui| {
-        let v = ui.visuals_mut();
-        v.slider_trailing_fill = true;
-        v.selection.bg_fill = ACCENT;
-        v.widgets.inactive.bg_fill = Color32::from_rgb(222, 214, 200);
-        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, MUTED);
-        ui.add(egui::Slider::new(value, 0..=8).show_value(false));
-    });
-}
-
 // 1:05 or 1:02:05 for the time a session has been open
 fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
-}
-
-// Escape closes a dialog; while a dropdown is open, Escape only closes the dropdown
-fn esc_pressed(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.memory(|m| m.any_popup_open())
-}
-
-// the theme: warm paper, cobalt for structure, vermilion for signals (favourites, selection, live sessions)
-fn apply_theme(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    let mut v = egui::Visuals::light();
-    v.panel_fill = PAPER;
-    v.window_fill = CARD;
-    v.window_stroke = egui::Stroke::new(1.0_f32, EDGE);
-    v.window_corner_radius = egui::CornerRadius::same(14);
-    v.menu_corner_radius = egui::CornerRadius::same(10);
-    v.extreme_bg_color = CARD;
-    v.faint_bg_color = Color32::from_rgb(240, 236, 228);
-    v.override_text_color = Some(INK);
-    v.hyperlink_color = ACCENT;
-    v.selection.bg_fill = ACCENT_TINT;
-    v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = egui::CornerRadius::same(9);
-    }
-    v.widgets.inactive.bg_fill = CARD;
-    v.widgets.inactive.weak_bg_fill = CARD;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, EDGE);
-    v.widgets.hovered.bg_fill = ACCENT_TINT;
-    v.widgets.hovered.weak_bg_fill = ACCENT_TINT;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
-    v.widgets.active.bg_fill = ACCENT;
-    v.widgets.active.weak_bg_fill = ACCENT;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-    style.visuals = v;
-    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.window_margin = egui::Margin::same(14);
-    use egui::{FontFamily, FontId, TextStyle};
-    style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
-    style.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
-    style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
-    style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
-    style.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
-    ctx.set_style(style);
-}
-
-// a sidebar entry with a signal-coloured bar when selected and a count on the right
-fn nav_item(ui: &mut egui::Ui, label: &str, count: usize, selected: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
-    let p = ui.painter().clone();
-    if selected {
-        p.rect_filled(rect, 9.0, CARD);
-        p.rect_filled(egui::Rect::from_min_size(rect.left_top() + egui::vec2(0.0, 9.0), egui::vec2(3.0, rect.height() - 18.0)), 2.0, SIGNAL);
-    } else if resp.hovered() {
-        p.rect_filled(rect, 9.0, Color32::from_rgba_unmultiplied(70, 52, 24, 14));
-    }
-    p.text(egui::pos2(rect.left() + 16.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(14.5), if selected { ACCENT } else { INK });
-    p.text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(12.5), MUTED);
-    resp.clicked()
-}
-
-// centred message with one primary action; returns true when the action is clicked
-fn empty_state(ui: &mut egui::Ui, msg: &str, action: &str) -> bool {
-    let mut clicked = false;
-    ui.vertical_centered(|ui| {
-        ui.add_space(70.0);
-        ui.label(RichText::new(msg).size(15.0).color(MUTED));
-        ui.add_space(14.0);
-        clicked = ui.add(egui::Button::new(RichText::new(action).color(Color32::WHITE)).fill(ACCENT)).clicked();
-    });
-    clicked
-}
-
-// paints the little wallpaper-style thumbnail; the colour is derived from the name so each device looks distinct
-fn paint_thumb(p: &egui::Painter, r: egui::Rect, seed: &str) {
-    let h = seed.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let (base, wave) = THUMBS[(h % THUMBS.len() as u32) as usize];
-    p.rect_filled(r, 10.0, base);
-    let clipped = p.with_clip_rect(r);
-    for k in 0..3u32 {
-        let pts: Vec<egui::Pos2> = (0..=24).map(|s| {
-            let t = s as f32 / 24.0;
-            let x = r.left() + t * r.width();
-            let y = r.top() + r.height() * (0.35 + 0.15 * k as f32) + (t * 6.0 + k as f32).sin() * r.height() * 0.12;
-            egui::pos2(x, y)
-        }).collect();
-        let alpha = 200 - (k as u8) * 60;
-        clipped.add(egui::Shape::line(pts, egui::Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(wave.r(), wave.g(), wave.b(), alpha))));
-    }
 }
 
 // the FreeRDP command-line arguments for one device, with optional gateway
@@ -615,13 +790,18 @@ impl App {
             status: String::new(), freerdp: String::new(), update_src: DEFAULT_UPDATE_SRC.into(), loglevel: String::new(),
             upd: Arc::new(Mutex::new(None)), upd_prompt: None,
             upd_result: Arc::new(Mutex::new(None)), upd_busy: false, upd_manual: false,
-            sessions: vec![], last_log: log_path(0), vault_saved: String::new(), vault_locked: false,
-            pending_link: None,
+            sessions: vec![], last_log: newest_log(), vault_saved: String::new(), vault_locked: false,
             sort_by: SortBy::Name, sort_desc: false, shown_order: vec![],
-            multi: Default::default(), confirm_batch: None, band_origin: None, band_active: false, band_empty: false, dropped: None, show_sessions: false, edit_defaults: None, defaults: Host::default(), logo: None,
+            multi: Default::default(), confirm_batch: None, band_origin: None, band_active: false, band_empty: false, problems: vec![], explained: Default::default(), checking: 0, show_sessions: false, quick: Quick { server: String::new(), user: String::new(), pass: String::new(), gw: QuickGw::None,
+                manual: Gateway::default(), session: Host::default(), tab: Tab::Display },
+            tab: Tab::Display, theme: None, dark: true, defaults_dirty: false, toast: None, defaults: Host::default(), logo: None,
         };
+        purge_logs(&log_dir());
+        file_leftovers();
+        app_log(&format!("rusty-mstsc {} started, macOS {}", VERSION, os_version()));
         let mut lg = Legacy::default();
         a.cfg_load(&mut lg);
+        a.dark = a.theme.unwrap_or(a.dark);
         a.vault_load(&mut lg);
         a.migrate(lg);
         if !a.update_src.is_empty() && a.update_src != "off" {
@@ -651,6 +831,8 @@ impl App {
                 "freerdp" => self.freerdp = v.into(),
                 "loglevel" => self.loglevel = v.into(),
                 "update" => self.update_src = v.into(),
+                "theme" => self.theme = match v { "dark" => Some(true), "light" => Some(false), _ => None },
+                "quick" => self.quick.session = Host::parse_fields(v),
                 "defaults" => self.defaults = Host::parse_fields(v),
                 _ => {}
             }
@@ -662,6 +844,8 @@ impl App {
         o += &format!("sort={}\nsortdesc={}\n", self.sort_by.code(), bit(self.sort_desc));
         if !self.freerdp.is_empty() { o += &format!("freerdp={}\n", self.freerdp); }
         if !self.loglevel.is_empty() { o += &format!("loglevel={}\n", self.loglevel); }
+        o += &format!("theme={}\n", match self.theme { Some(true) => "dark", Some(false) => "light", None => "system" });
+        o += &format!("quick={}\n", self.quick.session.to_line());
         o += &format!("defaults={}\n", self.defaults.to_line());
         o += &format!("update={}\n", self.update_src);
         let p = cfg_path();
@@ -669,8 +853,17 @@ impl App {
         if wrote { private_file(&p); }
         self.vault_save() && wrote
     }
-    fn save_quiet(&mut self) {
-        if !self.cfg_save() { self.status = "Could not save to disk or Keychain".into(); }
+    fn save_quiet(&mut self) { self.save_say(""); }
+    // save, then show a short note, or a dialog if saving failed
+    fn save_say(&mut self, done: &str) {
+        if !self.cfg_save() { self.tell("Not saved", "The changes could not be saved to disk or to the Keychain.", "If macOS asks, allow rusty-mstsc to use the Keychain."); }
+        else if !done.is_empty() { self.status = done.into(); }
+    }
+    // show a message as a dialog (and log it)
+    fn tell(&mut self, title: &str, text: impl Into<String>, hint: &str) {
+        let p = Problem { title: title.into(), text: text.into(), hint: hint.into(), log: None, retry: None };
+        app_log(&format!("{}: {}", p.title, p.text));
+        if !self.problems.contains(&p) { self.problems.push(p); }
     }
 
     // ---------- secrets: one Keychain item (credentials + gateways) ----------
@@ -727,14 +920,14 @@ impl App {
         match kc_read(KC_SVC, KC_ACCT) {
             Err(()) => {
                 self.vault_locked = true;
-                self.status = "Keychain access denied: saved credentials not loaded".into();
+                self.tell("Credentials not loaded", "Access to the Keychain was denied.", "Restart rusty-mstsc and choose Allow when macOS asks.");
             }
             Ok(Some(t)) => {
                 let unknown = self.vault_parse(&t, lg);
                 if unknown > 0 {
                     // never overwrite data this version does not understand
                     self.vault_locked = true;
-                    self.status = format!("{} saved entries could not be read; Keychain left unchanged", unknown);
+                    self.tell("Some credentials not loaded", format!("{} saved entries could not be read.", unknown), "The Keychain was left unchanged.");
                 }
                 self.vault_saved = self.vault_text();
             }
@@ -820,19 +1013,25 @@ impl App {
         self.gws.iter().find(|g| g.id == id)
     }
 
-    fn subtitle(&self) -> String {
-        match self.section {
-            Section::Credentials => format!("{} saved", self.creds.len()),
-            Section::Gateways => format!("{} gateways", self.gws.len()),
-            _ => format!("{} devices, {} favorites, {} connected now",
-                self.hosts.len(), self.hosts.iter().filter(|h| h.fav).count(), self.sessions.len()),
-        }
-    }
-
     // ---------- device actions ----------
-    fn open_host_edit(&mut self, idx: Option<usize>) {
-        let h = idx.and_then(|i| self.hosts.get(i).cloned()).unwrap_or_else(|| self.fresh_host());
-        self.edit_host = Some(HostEdit { idx, h, tab: Tab::General });
+    // save the device editor: first the new credential/gateway typed in it, then the device. Returns the device's index.
+    fn commit_edit(&mut self, e: &mut HostEdit) -> Result<usize, String> {
+        if e.h.name.trim().is_empty() { return Err("Enter the computer or server name.".into()); }
+        if e.new_cred && e.user.trim().is_empty() { return Err("Enter a user name for the new credential.".into()); }
+        if e.new_gw {
+            e.gw.name = e.gw.host.trim().into();
+            if e.gw.name.is_empty() { return Err("Enter the gateway server name.".into()); }
+            check_gw(&e.gw)?;
+        }
+        if e.new_cred { e.h.cred = Some(self.add_cred(&format!("{}@{}", e.user.trim(), host_of(&e.h.name)), &e.user, &e.pass)); }
+        if e.new_gw {
+            let mut g = e.gw.clone();
+            for f in [&mut g.name, &mut g.host, &mut g.user, &mut g.token] { *f = clean(f.trim()); }
+            g.pass = clean(&g.pass);
+            e.h.gw = Some(self.add_gw(g));
+        }
+        self.commit_host(e.idx, e.h.clone());
+        Ok(e.idx.filter(|i| *i < self.hosts.len()).unwrap_or(self.hosts.len() - 1))
     }
     fn commit_host(&mut self, idx: Option<usize>, mut h: Host) {
         h.name = clean(h.name.trim());
@@ -845,7 +1044,7 @@ impl App {
                 self.select_only(n);
             }
         }
-        self.status = if self.cfg_save() { "Saved".into() } else { "Could not save to disk or Keychain".into() };
+        self.save_say("Saved");
     }
     fn duplicate(&mut self, i: usize) {
         if let Some(mut h) = self.hosts.get(i).cloned() {
@@ -863,18 +1062,17 @@ impl App {
         let shown = if h.friendly.is_empty() { h.name.clone() } else { h.friendly.clone() };
         let base: String = shown.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
         let Some(path) = rfd::FileDialog::new().add_filter("RDP files", &["rdp"]).set_file_name(format!("{base}.rdp")).save_file() else { return };
-        self.status = if std::fs::write(&path, rdp_text(&h, &user, gw.as_ref())).is_ok() {
-            format!("Exported {} (password and gateway token not included)", base)
-        } else {
-            "Export failed".into()
-        };
+        match std::fs::write(&path, rdp_text(&h, &user, gw.as_ref())) {
+            Ok(()) => self.status = format!("Exported {} (password and gateway token not included)", base),
+            Err(e) => self.tell("Export failed", e.to_string(), "Choose another folder."),
+        }
     }
     // reads a .rdp file into a new device (and a credential for its user name)
     // kept for a future Import entry point; the header button was removed
     #[allow(dead_code)]
     fn import_rdp(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("RDP files", &["rdp"]).pick_file() else { return };
-        let Ok(b) = std::fs::read(&p) else { self.status = "Cannot read file".into(); return };
+        let Ok(b) = std::fs::read(&p) else { self.tell("Import failed", "The file cannot be read.", ""); return };
         let t = if b.starts_with(&[0xFF, 0xFE]) {
             let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             String::from_utf16_lossy(&u)
@@ -913,7 +1111,7 @@ impl App {
                 _ => {}
             }
         }
-        if server.is_empty() { self.status = "No 'full address' in that file".into(); return; }
+        if server.is_empty() { self.tell("Import failed", "The file does not name a PC.", ""); return; }
         h.name = clean(&server);
         h.res = if full { 8 } else { RES.iter().position(|r| r.0 == dw && r.1 == dh).unwrap_or(2) as u32 };
         if !user.is_empty() { h.cred = Some(self.add_cred(&format!("{}@{}", user, host_of(&server)), &user, "")); }
@@ -946,20 +1144,14 @@ impl App {
         c.user = clean(c.user.trim());
         c.pass = clean(&c.pass);
         c.modified = now_ts();
-        let link = self.pending_link.take();
         match id.and_then(|i| self.creds.iter().position(|x| x.id == i)) {
             Some(p) => { c.id = self.creds[p].id; self.creds[p] = c; }
             None => {
                 c.id = self.new_id();
-                let new_id = c.id;
                 self.creds.push(c);
-                // created from a device's Configure window: select it there
-                if link == Some(Link::HostCred) {
-                    if let Some(e) = self.edit_host.as_mut() { e.h.cred = Some(new_id); }
-                }
             }
         }
-        self.status = if self.cfg_save() { "Credential saved".into() } else { "Could not save to the Keychain".into() };
+        self.save_say("Credential saved");
     }
     fn open_gw_edit(&mut self, id: Option<u64>) {
         let g = self.gw_by(id).cloned().unwrap_or_default();
@@ -972,19 +1164,14 @@ impl App {
         g.pass = clean(&g.pass);
         g.token = clean(g.token.trim());
         g.modified = now_ts();
-        let link = self.pending_link.take();
         match id.and_then(|i| self.gws.iter().position(|x| x.id == i)) {
             Some(p) => { g.id = self.gws[p].id; self.gws[p] = g; }
             None => {
                 g.id = self.new_id();
-                let new_id = g.id;
                 self.gws.push(g);
-                if link == Some(Link::HostGw) {
-                    if let Some(e) = self.edit_host.as_mut() { e.h.gw = Some(new_id); }
-                }
             }
         }
-        self.status = if self.cfg_save() { "Gateway saved".into() } else { "Could not save to the Keychain".into() };
+        self.save_say("Gateway saved");
     }
     fn do_delete(&mut self, d: Del) {
         match d {
@@ -1024,52 +1211,61 @@ impl App {
     // Connect button / double-click: uses the device's saved credential and gateway; asks only for what is missing
     fn connect(&mut self, idx: usize) {
         let Some(h) = self.hosts.get(idx).cloned() else { return };
-        if h.name.trim().is_empty() { self.status = "This device has no PC name".into(); return; }
+        if h.name.trim().is_empty() { self.tell("Can't connect", "This device has no PC name.", "Add it under Configure."); return; }
         let cred = self.cred_by(h.cred).cloned();
         let gw = self.gw_by(h.gw).cloned().map(|g| resolved_gw(&self.creds, &g));
-        if let Some(g) = &gw {
-            if g.host.trim().is_empty() { self.status = format!("Gateway \"{}\" has no server name: fix it under Gateways", g.name); return; }
-            if g.logon == 2 && g.token.trim().is_empty() { self.status = format!("Gateway \"{}\" has no access token: fix it under Gateways", g.name); return; }
-            if g.logon == 3 && g.cred.is_none() { self.status = format!("Gateway \"{}\" has no saved credential: fix it under Gateways", g.name); return; }
-        }
-        let need_user = cred.as_ref().map_or(true, |c| c.user.is_empty() || c.pass.is_empty());
+        if let Err((t, hint)) = self.gw_problem(gw.as_ref()) { self.tell("Can't connect", t, hint); return; }
+        let (user, pass) = cred.map(|c| (c.user, c.pass)).unwrap_or_default();
+        self.connect_with(h, Some(idx), user, pass, gw);
+    }
+    // start, or first ask for whatever is missing
+    fn connect_with(&mut self, h: Host, idx: Option<usize>, user: String, pass: String, gw: Option<Gateway>) {
         let need_gw = gw.as_ref().map_or(false, |g| (g.logon == 1 || g.logon == 3) && (g.user.is_empty() || g.pass.is_empty()));
-        if need_user || need_gw {
-            self.cred_prompt = Some(CredPrompt {
-                idx,
-                user: cred.as_ref().map(|c| c.user.clone()).unwrap_or_default(),
-                pass: cred.as_ref().map(|c| c.pass.clone()).unwrap_or_default(),
-                need_gw,
-                gw_user: gw.as_ref().map(|g| g.user.clone()).unwrap_or_default(),
-                gw_pass: gw.as_ref().map(|g| g.pass.clone()).unwrap_or_default(),
-                save: false,
-            });
-            self.status = "Enter credentials to connect".into();
+        if user.is_empty() || pass.is_empty() || need_gw {
+            let (gw_user, gw_pass) = gw.as_ref().map(|g| (g.user.clone(), g.pass.clone())).unwrap_or_default();
+            self.cred_prompt = Some(CredPrompt { host: h, idx, gw, user, pass, need_gw, gw_user, gw_pass, save: false });
             return;
         }
-        let Some(c) = cred else { return };
-        self.launch(idx, c.user, c.pass, gw);
+        self.launch(h, idx, user, pass, gw);
+    }
+    fn connect_quick(&mut self) {
+        let mut h = self.quick.session.clone();
+        h.name = self.quick.server.trim().into();
+        if h.name.is_empty() { self.tell("Can't connect", "Enter the computer or server name.", ""); return; }
+        let gw = match self.quick.gw {
+            QuickGw::None => None,
+            QuickGw::Saved(id) => self.gw_by(Some(id)).cloned(),
+            QuickGw::Manual => {
+                let mut g = self.quick.manual.clone();
+                g.name = g.host.trim().into();
+                if let Err(m) = check_gw(&g) { self.tell("Can't connect", if g.host.trim().is_empty() { "Enter the gateway server name.".into() } else { m }, ""); return; }
+                Some(g)
+            }
+        };
+        if let Err((t, hint)) = self.gw_problem(gw.as_ref()) { self.tell("Can't connect", t, hint); return; }
+        let gw = gw.map(|g| resolved_gw(&self.creds, &g));
+        self.connect_with(h, None, self.quick.user.trim().to_string(), self.quick.pass.clone(), gw);
+    }
+    fn gw_problem(&self, g: Option<&Gateway>) -> Result<(), (String, &'static str)> {
+        let Some(g) = g else { return Ok(()) };
+        let what = if g.host.trim().is_empty() { "server name" } else if g.logon == 2 && g.token.trim().is_empty() { "access token" }
+            else if g.logon == 3 && g.cred.is_none() { "saved credential" } else { return Ok(()) };
+        Err((format!("Gateway \"{}\" has no {}.", g.name, what), "Add it under Gateways."))
     }
 
     fn fresh_host(&self) -> Host {
         Host { name: String::new(), friendly: String::new(), cred: None, gw: None, fav: false, last_connected: 0, ..self.defaults.clone() }
     }
-    fn open_defaults(&mut self) { self.edit_defaults = Some(self.defaults.clone()); }
 
     // several devices at once: start those whose credentials are saved, list the ones that need a password
     fn connect_many(&mut self, idx: Vec<usize>) {
-        let before = self.sessions.len();
         let mut skipped: Vec<String> = vec![];
         for i in idx {
             let name = self.hosts.get(i).map(|h| h.name.trim().to_string()).unwrap_or_default();
             self.connect(i);
             if self.cred_prompt.take().is_some() { skipped.push(name); }
         }
-        let started = self.sessions.len().saturating_sub(before);
-        if started == 0 && skipped.is_empty() { return; } // keep the message connect() set
-        let mut msg = format!("Started {} session(s)", started);
-        if !skipped.is_empty() { msg += &format!(". Needs a password, connect these one at a time: {}", skipped.join(", ")); }
-        self.status = msg;
+        if !skipped.is_empty() { self.tell("Password needed", format!("Not connected: {}", skipped.join(", ")), "Connect these one at a time to enter the password."); }
     }
 
     // ask FreeRDP to quit (SIGTERM, so it can log off cleanly); hard-kill only if that fails
@@ -1083,12 +1279,11 @@ impl App {
     }
 
     fn submit_prompt(&mut self, p: CredPrompt) {
-        let Some(h) = self.hosts.get(p.idx).cloned() else { return };
-        let mut gw = self.gw_by(h.gw).cloned().map(|g| resolved_gw(&self.creds, &g));
+        let (mut h, mut gw) = (p.host, p.gw);
         if let Some(g) = gw.as_mut() {
             if p.need_gw { g.user = p.gw_user.clone(); g.pass = p.gw_pass.clone(); }
         }
-        if p.save {
+        if let (true, Some(idx)) = (p.save, p.idx.filter(|i| *i < self.hosts.len())) {
             // update the device's credential if it is the same user, otherwise make a new one for this device
             let same = self.cred_by(h.cred).filter(|c| c.user.eq_ignore_ascii_case(p.user.trim())).map(|c| c.id);
             match same {
@@ -1098,33 +1293,41 @@ impl App {
                 None => {
                     let name = format!("{}@{}", p.user.trim(), host_of(&h.name));
                     let id = self.add_cred(&name, &p.user, &p.pass);
-                    self.hosts[p.idx].cred = Some(id);
+                    self.hosts[idx].cred = Some(id);
+                    h.cred = Some(id);
                 }
             }
             self.save_quiet();
         }
-        self.launch(p.idx, p.user, p.pass, gw);
+        self.launch(h, p.idx, p.user, p.pass, gw);
     }
 
-    fn launch(&mut self, idx: usize, user: String, pass: String, gw: Option<Gateway>) {
-        let Some(h) = self.hosts.get(idx).cloned() else { return };
+    fn launch(&mut self, h: Host, idx: Option<usize>, user: String, pass: String, gw: Option<Gateway>) {
         let server = h.name.trim().to_string();
         if self.sessions.iter().any(|s| s.server.eq_ignore_ascii_case(&server) && s.user.eq_ignore_ascii_case(&user)) {
-            self.status = format!("Session to {} already running", server);
+            self.tell("Already connected", format!("A session to {} is already open.", server), "");
             return;
         }
         if server.contains(|c: char| c == ',' || c.is_whitespace()) || gw.as_ref().is_some_and(|g| g.host.trim().contains(|c: char| c == ',' || c.is_whitespace())) {
-            self.status = "Host names must not contain spaces or commas".into();
+            self.tell("Can't connect", "PC and gateway names must not contain spaces or commas.", "Correct the name under Configure or Gateways.");
             return;
         }
         let Some(bin) = self.find_freerdp() else {
-            self.status = "Bundled FreeRDP missing. Build with ./build-app.sh (or brew install freerdp)".into();
+            self.tell("Can't connect", "FreeRDP is missing from the app.", "Reinstall rusty-mstsc, or build it with ./build-app.sh.");
             return;
         };
         let args = build_args(&h, &server, &user, &pass, gw.as_ref());
-        if args.iter().any(|a| a.contains('\n')) { self.status = "Invalid character (newline) in a field".into(); return; }
-        let log = (0..).map(log_path).find(|p| self.sessions.iter().all(|s| &s.log != p)).unwrap();
-        let (so, se) = match std::fs::File::create(&log).and_then(|f| { private_file(&log); f.try_clone().map(|g| (f, g)) }) {
+        if args.iter().any(|a| a.contains('\n')) { self.tell("Can't connect", "A field contains a line break.", "Correct it under Configure, Credentials or Gateways."); return; }
+        purge_logs(&log_dir());
+        let log = session_file();
+        let via = match &gw {
+            Some(g) => format!("{} ({}), logon: {}, skip for local addresses: {}", g.name, g.host.trim(), LOGON[g.logon.min(3)], if g.bypass { "yes" } else { "no" }),
+            None => "none".into(),
+        };
+        log_append(&log, &format!("rusty-mstsc {}, macOS {} ({})\nStarted: {}\nPC: {}\nUser: {}\nGateway: {}\nFreeRDP: {}\nOptions: {}\n\n",
+            VERSION, os_version(), std::env::consts::ARCH, chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z"), server, user, via, bin.display(), redact(&args)));
+        app_log(&format!("[session {}] {}: connecting (gateway: {})", session_id(&log), server, gw.as_ref().map_or("none", |g| g.host.trim())));
+        let (so, se) = match std::fs::OpenOptions::new().append(true).open(&log).and_then(|f| f.try_clone().map(|g| (f, g))) {
             Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
             Err(_) => (Stdio::null(), Stdio::null()),
         };
@@ -1133,963 +1336,70 @@ impl App {
             cmd.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
         }
         cmd.env("SDL_MAC_BACKGROUND_APP", "1");
+        // FreeRDP writes to the log file itself, so that its lines are in time order
+        if let (Some(d), Some(n)) = (log.parent(), log.file_name()) {
+            cmd.env("WLOG_APPENDER", "FILE").env("WLOG_FILEAPPENDER_OUTPUT_FILE_PATH", d).env("WLOG_FILEAPPENDER_OUTPUT_FILE_NAME", n);
+        }
         let mut child = match cmd.arg("/args-from:stdin").stdin(Stdio::piped()).stdout(so).stderr(se).spawn() {
             Ok(c) => c,
-            Err(e) => { self.status = format!("Cannot start {}: {}", bin.display(), e); return; }
+            Err(e) => { self.tell("Can't connect", format!("FreeRDP could not be started: {}", e), "Reinstall rusty-mstsc."); return; }
         };
         if let Some(mut si) = child.stdin.take() { let _ = si.write_all((args.join("\n") + "\n").as_bytes()); }
         for s in &mut self.sessions { s.front_until = None; } // only newest takes focus
-        self.last_log = log.clone();
-        if self.dropped.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&server)) { self.dropped = None; }
-        self.sessions.push(Session { child, server: server.clone(), user, log, front_until: Some(Instant::now() + Duration::from_secs(10)), started: Instant::now(), killed: false });
-        if let Some(h) = self.hosts.get_mut(idx) { h.last_connected = now_ts(); }
-        self.save_quiet();
-        self.status = format!("{}: session started", server);
-    }
-
-    // ---------- views ----------
-    fn host_menu(&mut self, ui: &mut egui::Ui, i: usize) {
-        let fav = self.hosts.get(i).map_or(false, |h| h.fav);
-        let name = self.hosts.get(i).map(|h| h.name.trim().to_string()).unwrap_or_default();
-        let live = self.sessions.iter().position(|s| !s.killed && s.server.eq_ignore_ascii_case(&name));
-        if let Some(k) = live {
-            if ui.button("Disconnect").clicked() { self.disconnect(k); ui.close_menu(); }
-        }
-        if ui.button("Connect").clicked() { self.connect(i); ui.close_menu(); }
-        ui.separator();
-        if ui.button("Configure...").clicked() { self.open_host_edit(Some(i)); ui.close_menu(); }
-        if ui.button("Duplicate").clicked() { self.duplicate(i); ui.close_menu(); }
-        if ui.button("Export...").clicked() { self.export_host(i); ui.close_menu(); }
-        if ui.button(if fav { "Remove from Favorites" } else { "Add to Favorites" }).clicked() {
-            if let Some(h) = self.hosts.get_mut(i) { h.fav = !h.fav; }
-            self.save_quiet();
-            ui.close_menu();
-        }
-        ui.separator();
-        if self.sort_by == SortBy::Manual {
-            let pos = self.shown_order.iter().position(|&x| x == i);
-            let up = pos.and_then(|p| p.checked_sub(1)).map(|p| self.shown_order[p]);
-            let down = pos.and_then(|p| self.shown_order.get(p + 1).copied());
-            if ui.add_enabled(up.is_some(), egui::Button::new("Move up")).clicked() {
-                if let Some(n) = up { self.swap_hosts(i, n); }
-                ui.close_menu();
-            }
-            if ui.add_enabled(down.is_some(), egui::Button::new("Move down")).clicked() {
-                if let Some(n) = down { self.swap_hosts(i, n); }
-                ui.close_menu();
-            }
-            ui.separator();
-        }
-        if ui.button("Delete...").clicked() { self.confirm_del = Some(Del::Host(i)); ui.close_menu(); }
-    }
-
-    // one device card: thumbnail, name, host (monospace), credential, gateway tag, live dot, star and "..." menu
-    fn tile(&mut self, ui: &mut egui::Ui, i: usize) -> egui::Rect {
-        let h = self.hosts[i].clone();
-        let title = if h.friendly.is_empty() { h.name.clone() } else { h.friendly.clone() };
-        let sub = match self.cred_by(h.cred) {
-            Some(c) if !c.user.is_empty() => c.user.clone(),
-            _ => "No credentials".to_string(),
-        };
-        let gw_name = self.gw_by(h.gw).map(|g| g.name.clone());
-        let live = self.sessions.iter().any(|s| s.server.eq_ignore_ascii_case(h.name.trim()));
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 84.0), egui::Sense::click());
-        let selected = self.multi.contains(&i);
-        let hovered = ui.rect_contains_pointer(rect);
-        let p = ui.painter().clone();
-
-        // card: a soft shadow underneath, an accent border when selected
-        let fill = if selected { Color32::from_rgb(234, 240, 248) } else { CARD };
-        let edge = if selected { egui::Stroke::new(1.5_f32, ACCENT) } else if hovered { egui::Stroke::new(1.0_f32, MUTED) } else { egui::Stroke::new(1.0_f32, EDGE) };
-        p.rect_filled(rect.translate(egui::vec2(0.0, 2.0)), 12.0, Color32::from_rgba_unmultiplied(70, 52, 24, 16));
-        p.rect_filled(rect, 12.0, fill);
-        p.rect_stroke(rect, 12.0, edge, egui::StrokeKind::Inside);
-
-        let thumb = egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 10.0), egui::vec2(64.0, 64.0));
-        paint_thumb(&p, thumb, &h.name);
-
-        let tx = thumb.right() + 14.0;
-        p.text(egui::pos2(tx, rect.top() + 23.0), egui::Align2::LEFT_CENTER, &title, FontId::proportional(15.0), INK);
-        let mut y = rect.top() + 43.0;
-        if !h.friendly.is_empty() {
-            p.text(egui::pos2(tx, y), egui::Align2::LEFT_CENTER, &h.name, FontId::monospace(12.0), MUTED);
-            y += 20.0;
-        }
-        p.text(egui::pos2(tx, y), egui::Align2::LEFT_CENTER, &sub, FontId::proportional(12.5), MUTED);
-
-        // gateway tag, bottom-right
-        if let Some(g) = gw_name {
-            let galley = p.layout_no_wrap(format!("Gateway: {}", g), FontId::proportional(11.5), ACCENT);
-            let size = galley.size() + egui::vec2(16.0, 8.0);
-            let tag = egui::Rect::from_min_size(egui::pos2(rect.right() - 14.0 - size.x, rect.bottom() - 14.0 - size.y), size);
-            p.rect_filled(tag, size.y / 2.0, ACCENT_TINT);
-            p.galley(tag.min + egui::vec2(8.0, 4.0), galley, ACCENT);
-        }
-        // live dot: a session to this PC is running
-        if live { p.circle_filled(egui::pos2(rect.right() - 58.0, rect.top() + 19.0), 4.0, LIVE); }
-
-        // favourite star, on the thumbnail corner (shown on hover, when selected, or when already a favourite)
-        if hovered || selected || h.fav {
-            let sr = egui::Rect::from_center_size(thumb.left_top() + egui::vec2(8.0, 8.0), egui::vec2(20.0, 20.0));
-            let sresp = ui.interact(sr, ui.id().with(("fav", i)), egui::Sense::click());
-            let (glyph, col) = if h.fav { ("★", SIGNAL) } else { ("☆", MUTED) };
-            p.text(sr.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), col);
-            if sresp.clicked() {
-                if let Some(x) = self.hosts.get_mut(i) { x.fav = !h.fav; }
-                self.save_quiet();
-            }
-        }
-        // "..." menu, top-right. Always present (fixed id) so an open menu is not closed by hover changes.
-        let mr = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-50.0, 8.0), egui::vec2(42.0, 24.0));
-        ui.scope_builder(egui::UiBuilder::new().id_salt(("menu", i)).max_rect(mr), |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend); // never wrap the dots onto a second line
-            ui.menu_button("•••", |ui| self.host_menu(ui, i));
-        });
-        resp.context_menu(|ui| self.host_menu(ui, i));
-        if resp.clicked() {
-            let (cmd, shift) = ui.input(|inp| (inp.modifiers.command, inp.modifiers.shift));
-            let pos = self.shown_order.iter().position(|&x| x == i);
-            if cmd {
-                if !self.multi.remove(&i) { self.multi.insert(i); }
-                self.selected = Some(i);
-            } else if let (true, Some(p), Some(a)) = (shift, pos, self.selected.and_then(|a| self.shown_order.iter().position(|&x| x == a))) {
-                let (lo, hi) = (a.min(p), a.max(p));
-                self.multi = self.shown_order[lo..=hi].iter().copied().collect();
-            } else {
-                self.select_only(i);
-            }
-        }
-        if resp.double_clicked() { self.connect(i); }
-        rect
-    }
-
-    fn select_only(&mut self, i: usize) {
-        self.multi.clear();
-        self.multi.insert(i);
-        self.selected = Some(i);
-    }
-
-    fn modal_open(&self) -> bool {
-        self.edit_host.is_some() || self.edit_cred.is_some() || self.edit_gw.is_some()
-            || self.cred_prompt.is_some() || self.confirm_del.is_some() || self.confirm_batch.is_some()
-            || self.edit_defaults.is_some() || self.show_sessions
-    }
-
-    fn delete_batch(&mut self, mut idx: Vec<usize>) {
-        idx.sort_unstable();
-        idx.dedup();
-        for i in idx.into_iter().rev() {
-            if i < self.hosts.len() { self.hosts.remove(i); }
-        }
-        self.multi.clear();
-        self.selected = None;
+        self.last_log = day_log();
+        self.sessions.push(Session { child, server: server.clone(), user, log, front_until: Some(Instant::now() + Duration::from_secs(10)), started: Instant::now(), killed: false,
+            title: if h.friendly.is_empty() { server.clone() } else { h.friendly.clone() }, key: idx.map(|_| host_key(&h)), shown_at: None, hidden: false, gw: gw.as_ref().map(|g| (g.host.clone(), g.logon)) });
+        if let Some(h) = idx.and_then(|i| self.hosts.get_mut(i)) { h.last_connected = now_ts(); }
         self.save_quiet();
     }
 
-    fn swap_hosts(&mut self, a: usize, b: usize) {
-        self.hosts.swap(a, b);
-        let (a_in, b_in) = (self.multi.remove(&a), self.multi.remove(&b));
-        if a_in { self.multi.insert(b); }
-        if b_in { self.multi.insert(a); }
-        if self.selected == Some(a) { self.selected = Some(b); } else if self.selected == Some(b) { self.selected = Some(a); }
-        self.save_quiet();
-    }
-
-    // drag across the list to select every device the rectangle touches
-    fn rubber_band(&mut self, ui: &mut egui::Ui, area: egui::Rect, rects: &[(usize, egui::Rect)]) {
-        let (pressed, down, released, pos, origin) = ui.input(|inp| (
-            inp.pointer.primary_pressed(), inp.pointer.primary_down(), inp.pointer.primary_released(),
-            inp.pointer.interact_pos(), inp.pointer.press_origin(),
-        ));
-        if pressed {
-            self.band_origin = origin.filter(|o| area.contains(*o));
-            self.band_active = false;
-            self.band_empty = self.band_origin.is_some_and(|o| !rects.iter().any(|(_, r)| r.contains(o)));
-        }
-        let Some(o) = self.band_origin else { return };
-        if released || !down {
-            // a click (no drag) on empty space clears the selection
-            if released && !self.band_active && self.band_empty {
-                self.multi.clear();
-                self.selected = None;
-            }
-            self.band_origin = None;
-            self.band_active = false;
-            self.band_empty = false;
-            return;
-        }
-        let Some(p) = pos else { return };
-        if !self.band_active && (p - o).length() < 5.0 { return; }
-        self.band_active = true;
-        let band = egui::Rect::from_two_pos(o, p);
-        let hits: Vec<usize> = rects.iter().filter(|(_, r)| r.intersects(band)).map(|(i, _)| *i).collect();
-        self.selected = hits.first().copied();
-        self.multi = hits.into_iter().collect();
-        let painter = ui.painter();
-        painter.rect_filled(band, 6.0, Color32::from_rgba_unmultiplied(29, 78, 137, 28));
-        painter.rect_stroke(band, 6.0, egui::Stroke::new(1.0_f32, ACCENT), egui::StrokeKind::Inside);
-        ui.ctx().request_repaint();
-    }
-
-    fn devices_view(&mut self, ui: &mut egui::Ui) {
-        // batch bar
-        if self.multi.len() > 1 {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} selected", self.multi.len())).strong().color(ACCENT));
-                if ui.button(format!("Connect {}", self.multi.len())).clicked() {
-                    let v: Vec<usize> = self.multi.iter().copied().collect();
-                    self.connect_many(v);
-                }
-                let del = egui::Button::new(RichText::new(format!("Delete {}...", self.multi.len())).color(Color32::WHITE)).fill(SIGNAL);
-                if ui.add(del).clicked() { self.confirm_batch = Some(self.multi.iter().copied().collect()); }
-                if ui.button("Clear selection").clicked() { self.multi.clear(); }
-            });
-            ui.add_space(4.0);
-        }
-        // sort controls: each dropdown sits in the same fixed-height, centred strip so the two line up
-        ui.horizontal(|ui| {
-            ui.label("Sort by:");
-            let mut key = self.sort_by;
-            let mut desc = self.sort_desc;
-            ui.allocate_ui_with_layout(egui::vec2(150.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("sort_key").selected_text(key.label()).width(150.0).show_ui(ui, |ui| {
-                    for k in [SortBy::Name, SortBy::Time, SortBy::Manual] { ui.selectable_value(&mut key, k, k.label()); }
-                });
-            });
-            let manual = self.sort_by == SortBy::Manual;
-            ui.allocate_ui_with_layout(egui::vec2(120.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                if manual { ui.disable(); } // Manual order: Move up / Move down are used instead
-                egui::ComboBox::from_id_salt("sort_order")
-                    .selected_text(if desc { "Descending" } else { "Ascending" }).width(120.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut desc, false, "Ascending");
-                        ui.selectable_value(&mut desc, true, "Descending");
-                    });
-            });
-            if key != self.sort_by { self.sort_by = key; self.save_quiet(); }
-            if desc != self.sort_desc { self.sort_desc = desc; self.save_quiet(); }
-        });
-        ui.add_space(4.0);
-
-        let q = self.search.trim().to_lowercase();
-        let fav_only = self.section == Section::Favorites;
-        let mut shown: Vec<usize> = (0..self.hosts.len()).filter(|&i| {
-            let h = &self.hosts[i];
-            (!fav_only || h.fav)
-                && (q.is_empty() || h.name.to_lowercase().contains(&q) || h.friendly.to_lowercase().contains(&q))
-        }).collect();
-        match self.sort_by {
-            SortBy::Name => shown.sort_by_key(|&i| {
-                let h = &self.hosts[i];
-                if h.friendly.is_empty() { h.name.to_lowercase() } else { h.friendly.to_lowercase() }
-            }),
-            SortBy::Time => shown.sort_by_key(|&i| self.hosts[i].last_connected),
-            SortBy::Manual => {}
-        }
-        if self.sort_desc && self.sort_by != SortBy::Manual { shown.reverse(); }
-        self.shown_order = shown.clone();
-
-        // shortcuts: Cmd+A selects all, Delete/Backspace deletes the selection, Escape clears it,
-        // Enter connects the selection. Ignored while a text box has focus or a dialog is open.
-        if !self.modal_open() && ui.ctx().memory(|m| m.focused().is_none()) {
-            let (select_all, delete, clear, enter) = ui.input_mut(|inp| (
-                inp.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
-                inp.consume_key(egui::Modifiers::NONE, egui::Key::Delete) | inp.consume_key(egui::Modifiers::NONE, egui::Key::Backspace),
-                inp.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            ));
-            if select_all {
-                self.multi = shown.iter().copied().collect();
-                self.selected = shown.first().copied();
-            }
-            if clear { self.multi.clear(); }
-            if delete && !self.multi.is_empty() { self.confirm_batch = Some(self.multi.iter().copied().collect()); }
-            if enter {
-                let v: Vec<usize> = if self.multi.is_empty() { self.selected.into_iter().collect() } else { self.multi.iter().copied().collect() };
-                if v.len() == 1 { self.connect(v[0]); } else if v.len() > 1 { self.connect_many(v); }
-            }
-        }
-        if shown.is_empty() {
-            ui.add_space(16.0);
-            let msg = if fav_only {
-                "No favorites yet. Click the star on a device to add it here."
-            } else if self.hosts.is_empty() {
-                "No saved devices yet. Click + to add one."
-            } else {
-                "Nothing matches the search."
-            };
-            if empty_state(ui, msg, "Add device") { self.open_host_edit(None); }
-            return;
-        }
-        let mut rects: Vec<(usize, egui::Rect)> = vec![];
-        let area = egui::ScrollArea::vertical().drag_to_scroll(false).show(ui, |ui| {
-            for pair in shown.chunks(2) {
-                ui.columns(2, |cols| {
-                    for (c, &i) in pair.iter().enumerate() {
-                        let r = self.tile(&mut cols[c], i);
-                        rects.push((i, r));
-                    }
-                });
-            }
-        }).inner_rect;
-        self.rubber_band(ui, area, &rects);
-    }
-
-    fn credentials_view(&mut self, ui: &mut egui::Ui) {
-        if self.creds.is_empty() {
-            ui.add_space(16.0);
-            if empty_state(ui, "No credentials yet. Add one, then choose it in a device's Configure window.", "Add credential") { self.open_cred_edit(None); }
-            return;
-        }
-        let (mut edit, mut del): (Option<u64>, Option<u64>) = (None, None);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("creds_grid").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
-                ui.label(RichText::new("Name").strong());
-                ui.label(RichText::new("User name").strong());
-                ui.label(RichText::new("Last modified").strong());
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-                for c in &self.creds {
-                    ui.label(c.name.as_str());
-                    ui.label(c.user.as_str());
-                    ui.label(fmt_ts(c.modified));
-                    if ui.button("Edit...").clicked() { edit = Some(c.id); }
-                    if ui.button("Delete...").clicked() { del = Some(c.id); }
-                    ui.end_row();
-                }
-            });
-        });
-        if let Some(id) = edit { self.open_cred_edit(Some(id)); }
-        if let Some(id) = del { self.confirm_del = Some(Del::Cred(id)); }
-    }
-
-    fn gateways_view(&mut self, ui: &mut egui::Ui) {
-        if self.gws.is_empty() {
-            ui.add_space(16.0);
-            if empty_state(ui, "No gateways yet. Add an RD Gateway, then choose it in a device's Configure window.", "Add gateway") { self.open_gw_edit(None); }
-            return;
-        }
-        let (mut edit, mut del): (Option<u64>, Option<u64>) = (None, None);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("gws_grid").striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
-                ui.label(RichText::new("Name").strong());
-                ui.label(RichText::new("Server").strong());
-                ui.label(RichText::new("Logon").strong());
-                ui.label(RichText::new("Last modified").strong());
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-                for g in &self.gws {
-                    ui.label(g.name.as_str());
-                    ui.label(g.host.as_str());
-                    let via = if g.logon == 3 { self.cred_by(g.cred).map_or(" (no credential)".to_string(), |c| format!(" ({})", c.name)) } else { String::new() };
-                    ui.label(format!("{}{}", LOGON[g.logon.min(3)], via));
-                    ui.label(fmt_ts(g.modified));
-                    if ui.button("Edit...").clicked() { edit = Some(g.id); }
-                    if ui.button("Delete...").clicked() { del = Some(g.id); }
-                    ui.end_row();
-                }
-            });
-        });
-        if let Some(id) = edit { self.open_gw_edit(Some(id)); }
-        if let Some(id) = del { self.confirm_del = Some(Del::Gw(id)); }
-    }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Cmd+N new item, Cmd+F search, Cmd+, defaults for new devices
-        let (new_item, find, prefs) = ctx.input_mut(|i| (
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
-            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma),
-        ));
-        if !self.modal_open() {
-            if new_item {
-                match self.section {
-                    Section::Credentials => self.open_cred_edit(None),
-                    Section::Gateways => self.open_gw_edit(None),
-                    _ => self.open_host_edit(None),
-                }
-            }
-            if find {
-                self.section = Section::Devices;
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_box")));
-            }
-            if prefs { self.open_defaults(); }
-        }
+    // finished sessions, sessions whose desktop has appeared, and explanations that are ready
+    fn poll_sessions(&mut self, ctx: &egui::Context) {
         let mut i = 0;
         while i < self.sessions.len() {
             let s = &mut self.sessions[i];
             if let Ok(Some(st)) = s.child.try_wait() {
-                let e = tail_errors(&s.log);
-                let (server, killed, log) = (s.server.clone(), s.killed, s.log.clone());
-                let clean_exit = st.success() && e.is_empty();
-                self.status = if killed { format!("{}: disconnected", server) }
-                    else if clean_exit { format!("{}: session ended", server) }
-                    else { format!("{}: session ended ({})\n{}", server, st, e) };
-                // an end nobody asked for offers a one-click reconnect
-                if !killed && !clean_exit { self.dropped = Some(server); }
-                self.last_log = log;
-                self.sessions.remove(i);
+                let s = self.sessions.remove(i);
+                self.status = format!("{}: {}", s.title, if s.killed { "disconnected" } else { "session ended" });
+                self.last_log = day_log();
+                let ended = Ended {
+                    // a session the user disconnected is only logged
+                    exit: if s.killed { Some(0) } else { st.code() },
+                    exit_text: if s.killed { format!("disconnected by the user, {}", st) } else { st.to_string() },
+                    server: s.server, title: s.title, gw: s.gw, log: s.log, key: s.key, secs: fmt_duration(s.started.elapsed()),
+                };
+                let (slot, c) = (self.explained.clone(), ctx.clone());
+                self.checking += 1;
+                std::thread::spawn(move || { let r = explain(ended); slot.lock().unwrap().push(r); c.request_repaint(); });
                 continue;
             }
+            if s.shown_at.is_none() && std::fs::read(&s.log).is_ok_and(|b| has(&b, DESKTOP_SHOWN.as_bytes())) { s.shown_at = Some(Instant::now()); }
             if let Some(t) = s.front_until {
                 if Instant::now() > t || front::activate(s.child.id()) { s.front_until = None; }
                 else { ctx.request_repaint_after(Duration::from_millis(200)); }
             }
             i += 1;
         }
-        if !self.sessions.is_empty() { ctx.request_repaint_after(Duration::from_millis(500)); }
-        if self.upd_prompt.is_none() { self.upd_prompt = self.upd.lock().unwrap().take(); }
-
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.sessions.is_empty() {
-                    ui.colored_label(MUTED, "●");
-                } else if ui.button(RichText::new(format!("● {} live", self.sessions.len())).color(LIVE)).on_hover_text("See live sessions and disconnect them").clicked() {
-                    self.show_sessions = true;
-                }
-                if !self.status.is_empty() { ui.add(egui::Label::new(self.status.clone()).wrap()); }
-            });
-            ui.horizontal(|ui| {
-                ui.label(format!("rusty-mstsc v{}", VERSION));
-                ui.hyperlink_to("GitHub", GITHUB_URL);
-                if self.last_log.exists() && ui.button("Open log").clicked() { let _ = Command::new("open").arg(&self.last_log).spawn(); }
-                if let Some(server) = self.dropped.clone() {
-                    ui.colored_label(SIGNAL, format!("{} dropped", server));
-                    if ui.button(format!("Reconnect {}", server)).clicked() {
-                        self.dropped = None;
-                        if let Some(i) = self.hosts.iter().position(|h| h.name.trim().eq_ignore_ascii_case(&server)) { self.connect(i); }
-                    }
-                    if ui.small_button("Dismiss").clicked() { self.dropped = None; }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let sel = self.selected.filter(|&i| i < self.hosts.len());
-                    let connect = egui::Button::new(RichText::new("Connect").color(Color32::WHITE)).fill(ACCENT).min_size(egui::vec2(90.0, 26.0));
-                    if ui.add_enabled(sel.is_some(), connect).clicked() {
-                        if self.multi.len() > 1 {
-                            let v: Vec<usize> = self.multi.iter().copied().collect();
-                            self.connect_many(v);
-                        } else if let Some(i) = sel { self.connect(i); }
-                    }
-                });
-            });
-        });
-
-        if self.logo.is_none() {
-            let img = egui::ColorImage::from_rgba_unmultiplied([256, 256], ICON_RGBA);
-            self.logo = Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR));
-        }
-
-        // left navigation
-        egui::SidePanel::left("nav").exact_width(200.0).resizable(false)
-            .frame(egui::Frame::default().fill(SIDEBAR).inner_margin(egui::Margin::same(14)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(logo) = &self.logo {
-                        ui.add(egui::Image::new((logo.id(), egui::vec2(26.0, 26.0))));
-                    }
-                    ui.label(RichText::new("rusty-mstsc").size(16.0).strong().color(INK));
-                });
-                ui.add_space(20.0);
-                let fav = self.hosts.iter().filter(|h| h.fav).count();
-                let items = [
-                    (Section::Favorites, "Favorites", fav),
-                    (Section::Devices, "Devices", self.hosts.len()),
-                    (Section::Credentials, "Credentials", self.creds.len()),
-                    (Section::Gateways, "Gateways", self.gws.len()),
-                ];
-                for (s, label, n) in items {
-                    if nav_item(ui, label, n, self.section == s) { self.section = s; }
-                }
-                ui.add_space(16.0);
-                if ui.button("Defaults for new devices").on_hover_text("Cmd+,").clicked() { self.open_defaults(); }
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let title = match self.section {
-                    Section::Favorites => "Favorites",
-                    Section::Devices => "Saved Devices",
-                    Section::Credentials => "Credentials",
-                    Section::Gateways => "Gateways",
-                };
-                ui.vertical(|ui| {
-                    ui.heading(title);
-                    ui.label(RichText::new(self.subtitle()).small().color(MUTED));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let add_label = match self.section { Section::Credentials => "Add credential", Section::Gateways => "Add gateway", _ => "Add device" };
-                    if ui.add(egui::Button::new(RichText::new(add_label).color(Color32::WHITE)).fill(ACCENT)).clicked()
-                    {
-                        match self.section {
-                            Section::Credentials => self.open_cred_edit(None),
-                            Section::Gateways => self.open_gw_edit(None),
-                            _ => self.open_host_edit(None),
-                        }
-                    }
-                    if matches!(self.section, Section::Devices | Section::Favorites) {
-                        ui.add(egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("search_box")).hint_text("Search").desired_width(180.0));
-                    }
-                });
-            });
-            ui.separator();
-            match self.section {
-                Section::Credentials => self.credentials_view(ui),
-                Section::Gateways => self.gateways_view(ui),
-                _ => self.devices_view(ui),
-            }
-        });
-
-        // live sessions: see them, disconnect one or all
-        if self.show_sessions {
-            let mut show = true;
-            let mut kill: Option<usize> = None;
-            let mut kill_all = false;
-            egui::Window::new("Live sessions").open(&mut show).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    if self.sessions.is_empty() { ui.label("No live sessions."); }
-                    egui::Grid::new("live_sessions").num_columns(4).spacing([16.0, 8.0]).show(ui, |ui| {
-                        for (k, s) in self.sessions.iter().enumerate() {
-                            ui.label(RichText::new(&s.server).monospace());
-                            ui.label(if s.user.is_empty() { "-" } else { s.user.as_str() });
-                            ui.label(fmt_duration(s.started.elapsed()));
-                            if ui.add_enabled(!s.killed, egui::Button::new("Disconnect")).clicked() { kill = Some(k); }
-                            ui.end_row();
-                        }
-                    });
-                    if self.sessions.len() > 1 && ui.button("Disconnect all").clicked() { kill_all = true; }
-                });
-            self.show_sessions = show;
-            if let Some(k) = kill { self.disconnect(k); }
-            if kill_all { for k in 0..self.sessions.len() { self.disconnect(k); } }
-        }
-
-        // defaults for new devices (Cmd+,)
-        if let Some(mut d) = self.edit_defaults.take() {
-            let mut show = true;
-            let (mut save, mut cancel) = (false, esc_pressed(ctx));
-            egui::Window::new("Defaults for new devices").open(&mut show).collapsible(false).resizable(false)
-                .default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("New devices start with these settings. Existing devices are not changed.");
-                    ui.add_space(6.0);
-                    ui.label("Size");
-                    ui.horizontal(|ui| {
-                        ui.label("Small");
-                        size_slider(ui, &mut d.res);
-                        ui.label("Full Screen");
-                    });
-                    ui.checkbox(&mut d.multimon, "Use all my monitors for the remote session");
-                    ui.add_space(6.0);
-                    ui.label("Colors");
-                    egui::ComboBox::from_id_salt("def_color").selected_text(COLORS[d.color.min(3)]).show_ui(ui, |ui| {
-                        for (i, c) in COLORS.iter().enumerate() { ui.selectable_value(&mut d.color, i, *c); }
-                    });
-                    ui.add_space(6.0);
-                    ui.label("Remote audio");
-                    egui::ComboBox::from_id_salt("def_audio").selected_text(AUDIO[d.audio.min(2)]).show_ui(ui, |ui| {
-                        for (i, c) in AUDIO.iter().enumerate() { ui.selectable_value(&mut d.audio, i, *c); }
-                    });
-                    ui.label("Apply Windows key combinations:");
-                    egui::ComboBox::from_id_salt("def_keyb").selected_text(KEYB[d.keyb.min(2)]).show_ui(ui, |ui| {
-                        for (i, c) in KEYB.iter().enumerate() { ui.selectable_value(&mut d.keyb, i, *c); }
-                    });
-                    ui.label("Local devices and resources:");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut d.printers, "Printers");
-                        ui.checkbox(&mut d.clipboard, "Clipboard");
-                        ui.checkbox(&mut d.drives, "Drives");
-                        ui.checkbox(&mut d.smart, "Smart cards");
-                    });
-                    ui.checkbox(&mut d.recon, "Reconnect if the connection is dropped");
-                    ui.label("If server authentication fails:");
-                    egui::ComboBox::from_id_salt("def_auth").selected_text(AUTH[d.auth.min(2)]).show_ui(ui, |ui| {
-                        for (i, c) in AUTH.iter().enumerate() { ui.selectable_value(&mut d.auth, i, *c); }
-                    });
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(ACCENT)).clicked() { save = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if save { self.defaults = d; self.save_quiet(); self.status = "Defaults saved".into(); }
-            else if !cancel && show { self.edit_defaults = Some(d); }
-        }
-
-        // Configure PC / Add PC
-        if let Some(mut e) = self.edit_host.take() {
-            // Enter saves, Escape closes. Ignored while a dropdown is open or a nested editor is on top.
-            let nested = self.edit_cred.is_some() || self.edit_gw.is_some();
-            let popup_open = ctx.memory(|m| m.any_popup_open());
-            let (key_enter, key_esc) = if nested || popup_open { (false, false) } else {
-                ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)))
-            };
-            let (mut save, mut cancel, mut open) = (key_enter, key_esc, true);
-            let (mut want_cred, mut want_gw) = (false, false);
-            let creds = self.creds.clone();
-            let gws = self.gws.clone();
-            egui::Window::new(if e.idx.is_some() { "Configure PC" } else { "Add PC" })
-                .open(&mut open).collapsible(false).resizable(false).default_width(540.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    egui::Grid::new("pc_name").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                        ui.label("PC name:");
-                        ui.add(egui::TextEdit::singleline(&mut e.h.name).desired_width(380.0));
-                        ui.end_row();
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        for (t, n) in TABS { ui.selectable_value(&mut e.tab, t, n); }
-                    });
-                    ui.separator();
-                    match e.tab {
-                        Tab::General => {
-                            egui::Grid::new("general").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                                ui.label("Friendly name:");
-                                ui.add(egui::TextEdit::singleline(&mut e.h.friendly).hint_text("Optional").desired_width(300.0));
-                                ui.end_row();
-
-                                ui.label("Credentials:");
-                                let cl = creds.iter().find(|c| Some(c.id) == e.h.cred).map_or("Ask when required".to_string(), |c| c.name.clone());
-                                egui::ComboBox::from_id_salt("cred_pick").selected_text(cl).width(300.0).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut e.h.cred, None, "Ask when required");
-                                    for c in &creds { ui.selectable_value(&mut e.h.cred, Some(c.id), c.name.as_str()); }
-                                    ui.separator();
-                                    if ui.selectable_label(false, "Add credential...").clicked() { want_cred = true; }
-                                });
-                                ui.end_row();
-
-                                ui.label("Gateway:");
-                                let gl = gws.iter().find(|g| Some(g.id) == e.h.gw).map_or("None".to_string(), |g| g.name.clone());
-                                ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("gw_pick").selected_text(gl).width(300.0).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut e.h.gw, None, "None");
-                                    for g in &gws { ui.selectable_value(&mut e.h.gw, Some(g.id), g.name.as_str()); }
-                                    ui.separator();
-                                    if ui.selectable_label(false, "Add gateway...").clicked() { want_gw = true; }
-                                });
-                                if ui.button("+ Add gateway").clicked() { want_gw = true; }
-                                });
-                                ui.end_row();
-                            });
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut e.h.recon, "Reconnect if the connection is dropped");
-                            ui.checkbox(&mut e.h.admin, "Connect to an admin session");
-                        }
-                        Tab::Display => {
-                            ui.label("Choose the size of your remote desktop. Drag the slider all the way to the right to use the full screen.");
-                            ui.horizontal(|ui| {
-                                ui.label("Small");
-                                size_slider(ui, &mut e.h.res);
-                                ui.label("Large");
-                            });
-                            ui.label(if e.h.res >= 8 { "Full Screen".to_string() } else { format!("{} by {} pixels", RES[e.h.res as usize].0, RES[e.h.res as usize].1) });
-                            ui.checkbox(&mut e.h.multimon, "Use all my monitors for the remote session");
-                            ui.add_space(8.0);
-                            ui.label("Colors");
-                            egui::ComboBox::from_id_salt("color").selected_text(COLORS[e.h.color.min(3)]).show_ui(ui, |ui| {
-                                for (i, c) in COLORS.iter().enumerate() { ui.selectable_value(&mut e.h.color, i, *c); }
-                            });
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut e.h.bar, "Display the connection bar when I use the full screen");
-                        }
-                        Tab::Devices => {
-                            ui.label("Remote audio");
-                            egui::ComboBox::from_id_salt("audio").selected_text(AUDIO[e.h.audio.min(2)]).show_ui(ui, |ui| {
-                                for (i, c) in AUDIO.iter().enumerate() { ui.selectable_value(&mut e.h.audio, i, *c); }
-                            });
-                            ui.add_space(8.0);
-                            ui.label("Apply Windows key combinations:");
-                            egui::ComboBox::from_id_salt("keyb").selected_text(KEYB[e.h.keyb.min(2)]).show_ui(ui, |ui| {
-                                for (i, c) in KEYB.iter().enumerate() { ui.selectable_value(&mut e.h.keyb, i, *c); }
-                            });
-                            ui.add_space(8.0);
-                            ui.label("Local devices and resources:");
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut e.h.printers, "Printers");
-                                ui.checkbox(&mut e.h.clipboard, "Clipboard");
-                                ui.checkbox(&mut e.h.drives, "Drives");
-                                ui.checkbox(&mut e.h.smart, "Smart cards");
-                            });
-                        }
-                        Tab::Experience => {
-                            ui.label("Choose your connection speed to optimize performance.");
-                            let old = e.h.perf;
-                            egui::ComboBox::from_id_salt("perf").selected_text(PERF[e.h.perf.min(6)]).show_ui(ui, |ui| {
-                                for (i, c) in PERF.iter().enumerate() { ui.selectable_value(&mut e.h.perf, i, *c); }
-                            });
-                            if e.h.perf != old { e.h.feats = PRESETS[e.h.perf.min(6)]; }
-                            for i in 0..6 { ui.checkbox(&mut e.h.feats[i], FEATS[i]); }
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut e.h.bmp, "Persistent bitmap caching");
-                        }
-                        Tab::Advanced => {
-                            ui.label("If server authentication fails:");
-                            egui::ComboBox::from_id_salt("auth").selected_text(AUTH[e.h.auth.min(2)]).show_ui(ui, |ui| {
-                                for (i, c) in AUTH.iter().enumerate() { ui.selectable_value(&mut e.h.auth, i, *c); }
-                            });
-                        }
-                    }
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save").clicked() { save = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            // "Add credential..." / "Add gateway..." open their editor on top; this window stays open
-            let mut keep = !cancel && open;
-            if save && !e.h.name.trim().is_empty() {
-                keep = false;
-                let (idx, h) = (e.idx, e.h.clone());
-                self.commit_host(idx, h);
-            } else if save {
-                self.status = "Enter the PC name".into();
-                keep = true;
-            }
-            if want_cred || want_gw { keep = true; }
-            if keep { self.edit_host = Some(e); }
-            if want_cred {
-                self.pending_link = Some(Link::HostCred);
-                self.open_cred_edit(None);
-            }
-            if want_gw {
-                self.pending_link = Some(Link::HostGw);
-                self.open_gw_edit(None);
+        for r in std::mem::take(&mut *self.explained.lock().unwrap()) {
+            self.checking = self.checking.saturating_sub(1);
+            if let Some(p) = r {
+                self.status.clear();
+                self.problems.push(p);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus); // bring the message to the user
             }
         }
-
-        // Credential editor
-        if let Some(mut e) = self.edit_cred.take() {
-            let (mut save, mut cancel, mut open) = (false, esc_pressed(ctx), true);
-            egui::Window::new(if e.id.is_some() { "Edit Credential" } else { "Add Credential" })
-                .open(&mut open).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    egui::Grid::new("cred_edit").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                        ui.label("Name:");
-                        ui.add(egui::TextEdit::singleline(&mut e.c.name).hint_text("e.g. Work admin").desired_width(280.0));
-                        ui.end_row();
-                        ui.label("User name:");
-                        ui.add(egui::TextEdit::singleline(&mut e.c.user).desired_width(280.0));
-                        ui.end_row();
-                        ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut e.c.pass).password(true).desired_width(280.0));
-                        ui.end_row();
-                    });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Stored in the macOS Keychain. Leave the password empty to be asked when connecting.").small());
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save").clicked() { save = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if save && !e.c.name.trim().is_empty() && !e.c.user.trim().is_empty() {
-                let (id, c) = (e.id, e.c);
-                self.commit_cred(id, c);
-            } else if save {
-                self.status = "Enter a name and user name for the credential".into();
-                self.edit_cred = Some(e);
-            } else if !cancel && open {
-                self.edit_cred = Some(e);
-            } else {
-                self.pending_link = None;
-            }
-        }
-
-        // Gateway editor
-        if let Some(mut e) = self.edit_gw.take() {
-            let (mut save, mut cancel, mut open) = (false, esc_pressed(ctx), true);
-            let creds = self.creds.clone();
-            egui::Window::new(if e.id.is_some() { "Edit Gateway" } else { "Add Gateway" })
-                .open(&mut open).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    egui::Grid::new("gw_edit").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                        ui.label("Name:");
-                        ui.add(egui::TextEdit::singleline(&mut e.g.name).hint_text("e.g. awseu").desired_width(280.0));
-                        ui.end_row();
-                        ui.label("Server name:");
-                        ui.add(egui::TextEdit::singleline(&mut e.g.host).hint_text("gateway.example.com").desired_width(280.0));
-                        ui.end_row();
-                        ui.label("Logon method:");
-                        egui::ComboBox::from_id_salt("gw_logon").selected_text(LOGON[e.g.logon.min(3)]).width(280.0).show_ui(ui, |ui| {
-                            for (i, c) in LOGON.iter().enumerate() { ui.selectable_value(&mut e.g.logon, i, *c); }
-                        });
-                        ui.end_row();
-                        if e.g.logon == 1 {
-                            ui.label("User name:");
-                            ui.add(egui::TextEdit::singleline(&mut e.g.user).desired_width(280.0));
-                            ui.end_row();
-                            ui.label("Password:");
-                            ui.add(egui::TextEdit::singleline(&mut e.g.pass).password(true).desired_width(280.0));
-                            ui.end_row();
-                        }
-                        if e.g.logon == 2 {
-                            ui.label("Access token:");
-                            ui.add(egui::TextEdit::singleline(&mut e.g.token).password(true).desired_width(280.0));
-                            ui.end_row();
-                        }
-                        if e.g.logon == 3 {
-                            ui.label("Credential:");
-                            let cl = creds.iter().find(|c| Some(c.id) == e.g.cred).map_or("Choose...".to_string(), |c| c.name.clone());
-                            egui::ComboBox::from_id_salt("gw_cred").selected_text(cl).width(280.0).show_ui(ui, |ui| {
-                                ui.selectable_value(&mut e.g.cred, None, "None");
-                                for c in &creds { ui.selectable_value(&mut e.g.cred, Some(c.id), c.name.as_str()); }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut e.g.bypass, "Bypass RD Gateway server for local addresses");
-                    ui.label(RichText::new("Passwords and tokens are stored in the macOS Keychain.").small());
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save").clicked() { save = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if save {
-                match check_gw(&e.g) {
-                    Ok(()) => { let (id, g) = (e.id, e.g); self.commit_gw(id, g); }
-                    Err(msg) => { self.status = msg; self.edit_gw = Some(e); }
-                }
-            } else if !cancel && open {
-                self.edit_gw = Some(e);
-            } else {
-                self.pending_link = None;
-            }
-        }
-
-        // delete confirmation
-        if let Some(d) = self.confirm_del.take() {
-            let what = match d {
-                Del::Host(i) => format!("the device \"{}\"", self.hosts.get(i).map(|h| h.name.clone()).unwrap_or_default()),
-                Del::Cred(id) => format!("the credential \"{}\"", self.cred_by(Some(id)).map(|c| c.name.clone()).unwrap_or_default()),
-                Del::Gw(id) => format!("the gateway \"{}\"", self.gw_by(Some(id)).map(|g| g.name.clone()).unwrap_or_default()),
-            };
-            let note = match d {
-                Del::Host(_) => "Its saved settings are removed.",
-                _ => "Devices that use it go back to their default setting.",
-            };
-            let (mut ok, mut cancel) = (false, false);
-            egui::Window::new("Confirm delete").collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(format!("Delete {}?", what));
-                    ui.label(note);
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Delete").clicked() { ok = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if ok { self.do_delete(d); } else if !cancel { self.confirm_del = Some(d); }
-        }
-
-        // batch delete confirmation
-        if let Some(idx) = self.confirm_batch.take() {
-            let (mut ok, mut cancel) = (false, false);
-            let n = idx.len();
-            egui::Window::new("Confirm delete").collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(format!("Delete {} devices?", n));
-                    ui.label("Their saved settings are removed. Credentials and gateways are kept.");
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(SIGNAL)).clicked() { ok = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if ok { self.delete_batch(idx); } else if !cancel { self.confirm_batch = Some(idx); }
-        }
-
-        // enter credentials for a connect that is missing them (replaces FreeRDP's native login window)
-        if let Some(mut p) = self.cred_prompt.take() {
-            let host_name = self.hosts.get(p.idx).map(|h| h.name.clone()).unwrap_or_default();
-            let (mut go, mut cancel) = (false, false);
-            egui::Window::new("Enter your credentials").collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(format!("Remote computer: {}", host_name));
-                    egui::Grid::new("credgrid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                        ui.label("User name:");
-                        ui.add(egui::TextEdit::singleline(&mut p.user).desired_width(260.0));
-                        ui.end_row();
-                        ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut p.pass).password(true).desired_width(260.0));
-                        ui.end_row();
-                        if p.need_gw {
-                            ui.label("Gateway user:");
-                            ui.add(egui::TextEdit::singleline(&mut p.gw_user).desired_width(260.0));
-                            ui.end_row();
-                            ui.label("Gateway password:");
-                            ui.add(egui::TextEdit::singleline(&mut p.gw_pass).password(true).desired_width(260.0));
-                            ui.end_row();
-                        }
-                    });
-                    ui.checkbox(&mut p.save, "Save these credentials for this PC");
-                    let gw_ok = !p.need_gw || (!p.gw_user.is_empty() && !p.gw_pass.is_empty() && !p.gw_user.contains(',') && !p.gw_pass.contains(','));
-                    let valid = !p.user.trim().is_empty() && !p.pass.is_empty() && gw_ok;
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(valid, egui::Button::new("Connect")).clicked() { go = true; }
-                        if ui.button("Cancel").clicked() { cancel = true; }
-                    });
-                });
-            if go {
-                self.submit_prompt(p);
-            } else if cancel {
-                self.status = "Connection cancelled".into();
-            } else {
-                self.cred_prompt = Some(p);
-            }
-        }
-
-        // update notice
-        if let Some((ver, page)) = self.upd_prompt.clone() {
-            let (mut go, mut later) = (false, false);
-            egui::Window::new("rusty-mstsc update").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("rusty-mstsc {} is available (current {}).", ver, VERSION));
-                if self.upd_busy { ui.spinner(); ui.label("Downloading and installing..."); return; }
-                if self.upd_manual {
-                    ui.label("Install manually, then run in Terminal:");
-                    ui.monospace(XATTR_CMD);
-                    if ui.button("Copy command").clicked() { ui.ctx().copy_text(XATTR_CMD.into()); }
-                    if ui.button("Open release page").clicked() { open_url(&page); }
-                } else if ui.button("Update and restart").clicked() { go = true; }
-                if ui.button("Later").clicked() { later = true; }
-            });
-            if go {
-                if !self.sessions.is_empty() { self.status = "Close all sessions before updating".into(); }
-                else {
-                    self.upd_busy = true;
-                    let (slot, c, v, p) = (self.upd_result.clone(), ctx.clone(), ver.clone(), page.clone());
-                    std::thread::spawn(move || { let r = install_update(&p, &v); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
-                }
-            }
-            if later { self.upd_prompt = None; }
-        }
-        let done = self.upd_result.lock().unwrap().take();
-        match done {
-            Some(Ok(app)) => { let _ = Command::new("open").arg("-n").arg(app).spawn(); std::process::exit(0); }
-            Some(Err(e)) => { self.upd_busy = false; self.upd_manual = true; self.status = format!("Update failed: {}", e); }
-            None => {}
-        }
+        if !self.sessions.is_empty() || self.checking > 0 { ctx.request_repaint_after(Duration::from_millis(400)); }
     }
 }
 
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 600.0])
-            .with_min_inner_size([760.0, 440.0])
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([820.0, 540.0])
             .with_title("rusty-mstsc")
+            // macOS: draw our own top bar where the title bar is; the three window buttons stay
+            .with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false)
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: ICON_RGBA.to_vec(),
                 width: 256,
@@ -2097,5 +1407,10 @@ fn main() -> eframe::Result<()> {
             })),
         ..Default::default()
     };
-    eframe::run_native("rusty-mstsc", opts, Box::new(|cc| { apply_theme(&cc.egui_ctx); Ok(Box::new(App::new())) }))
+    eframe::run_native("rusty-mstsc", opts, Box::new(|cc| {
+        ui::setup(&cc.egui_ctx);
+        let app = App::new();
+        ui::apply_theme(&cc.egui_ctx, app.dark);
+        Ok(Box::new(app))
+    }))
 }
