@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE};
 use windows::Win32::Security::Credentials::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Com::*;
@@ -12,7 +12,7 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_CONTROL, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_CONTROL, VK_ESCAPE, VK_MENU};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -30,19 +30,21 @@ const WM_UPDATE_AVAIL: u32 = WM_APP + 3;
 const WM_UPDATE_READY: u32 = WM_APP + 4;
 const WM_UPDATE_FAIL: u32 = WM_APP + 5;
 const WM_ASK_FILE: u32 = WM_APP + 7; // a .rdp file was opened: ask before connecting
+const WM_CONNECT_GO: u32 = WM_APP + 60; // wparam = session id; the computer answered, connect now
 const WM_CONNECT_FAIL: u32 = WM_APP + 6; // wparam = session id; text is in CONN_ERR
 
 // control ids
-const ID_TAB: isize = 300;
 const ID_STATUS: isize = 301;
 const ID_CONNECT: isize = 302;
 const ID_LINK: isize = 305;
 const GITHUB_URL: &str = "https://github.com/pirate585/rusty-mstsc";
 const DEFAULT_UPDATE_SRC: &str = "pirate585/rusty-mstsc";
 const ID_SUB: isize = 63; // the line under the heading (a count or a hint)
-// the main window, and the sidebar layout in the design (CSS pixels at 96 dpi)
-const MAIN_W: i32 = 740;
-const MAIN_H: i32 = 720;
+// the main window (smallest size, and the size of the first start) and the sidebar, in CSS pixels at 96 dpi
+const MAIN_W: i32 = 760;
+const MAIN_H: i32 = 600;
+const FIRST_W: i32 = 1120;
+const FIRST_H: i32 = 740;
 const TOP_H: i32 = 44;     // top bar height
 const SIDE_W: i32 = 220;   // sidebar width
 const CONTENT_X: i32 = 244; // content column: sidebar plus a 24 gap
@@ -78,39 +80,35 @@ const ID_SORT: isize = 48;
 const ID_DEV_EDIT: isize = 54;
 const ID_VIEW_CRED: isize = 55;
 const ID_VIEW_GW: isize = 56;
+const ID_VIEW_SET: isize = 65;
+const NAV: [isize; 6] = [ID_VIEW_CONNECT, ID_VIEW_FAV, ID_VIEW_DEV, ID_VIEW_CRED, ID_VIEW_GW, ID_VIEW_SET]; // in the order of the view numbers
 const ID_THEME: isize = 114; // Light / Dark mode toggle button
 const ID_BRAND: isize = 64;
 const ID_SEARCH: isize = 61;
 const ID_HEAD: isize = 62;
 const ID_GWSEL: isize = 80;
-const ID_SAVECONN: isize = 82;
+const ID_SAVEAS: isize = 86;    // Quick Connect: keep it as a device
+const ID_SAVEGO: isize = 87;    // drawer: Save & Connect
+const ID_CLOSEX: isize = 88;
+const ID_DTITLE: isize = 115;
+const ID_DSTAT: isize = 116;    // drawer: what has to be corrected
+const ID_SUMMARY: isize = 69;
+const ID_THEMESEL: isize = 66;
+const ID_LOGLAST: isize = 67;
+const ID_LOGDIR: isize = 68;
+const ID_TAB0: isize = 130;     // four settings tabs
+const ID_DEPTH0: isize = 140;   // four colour depths
 const ID_SAVEBTN: isize = 83;
 const ID_CANCELBTN: isize = 84;
 const ID_FRIENDLY: isize = 85;
-const ID_GRP_LOGON: isize = 90;
-const ID_GRP_GW: isize = 91;
-const ID_L_HINT: isize = 92;
-const ID_L_COMP: isize = 93;
-const ID_L_CRED: isize = 94;
-const ID_L_UUSER: isize = 95;
 const ID_UPWD_USER: isize = 96;
-const ID_L_UPWD: isize = 97;
 const ID_UPWD_PASS: isize = 98;
-const ID_L_AUTH: isize = 99;
-const ID_L_GW: isize = 100;
-const ID_L_GWSRV: isize = 102;
 const ID_GWSRV: isize = 103;
-const ID_L_GWLOGON: isize = 104;
 const ID_GWLOGON: isize = 105;
-const ID_L_GWTOK: isize = 106;
 const ID_GWTOK: isize = 107;
-const ID_L_GWUSER: isize = 108;
 const ID_GWUSER: isize = 109;
-const ID_L_GWPASS: isize = 110;
 const ID_GWPASS: isize = 111;
-const ID_L_FRIEND: isize = 112;
 // inline gateway: the saved credential for logon method 4, and bypass for local addresses
-const ID_L_GWCRED: isize = 120;
 const ID_GWCRED: isize = 121;
 const ID_GWBYPASS: isize = 122;
 const ID_ADMIN: isize = 123; // admin mode (mstsc /admin)
@@ -139,7 +137,10 @@ thread_local! { static GW_CRED: RefCell<(String, String, String)> = RefCell::new
 const PAGE_QUICK: u8 = 0;
 const PAGE_EDIT: u8 = 1;
 const PAGE_ADD: u8 = 2;
+const PAGE_SET: u8 = 3; // the defaults for new devices, on the Settings page
 const LBL_BASE: isize = 520;
+const FORM_TITLE: isize = 540;
+const FORM_NOTE: isize = 541; // what is missing, in red
 // the credential and gateway chosen on the form (0 = none / ask when required)
 thread_local! {
     static FORM_CRED: std::cell::Cell<u64> = std::cell::Cell::new(0);
@@ -164,6 +165,8 @@ const BATCH_IDS: [isize; 4] = [ID_BATCH_LBL, ID_BATCH_CONN, ID_BATCH_DEL, ID_BAT
 const IID_NONSCRIPTABLE5: u128 = 0x4F6996D5_D7B1_412C_B0FF_063718566907;
 const TIMER_RESIZE: usize = 1;
 const TIMER_CONNECT: usize = 2;
+const TIMER_REVEAL: usize = 5; // shows a session window that has waited long enough
+const REVEAL_MS: u32 = 5000;
 const TIMER_FAILS: usize = 3; // failures that arrive together are shown in one box
 const TIMER_NET: usize = 4; // checks whether the network address changed
 // same layout as the Windows COPYDATASTRUCT (the WM_COPYDATA payload)
@@ -522,6 +525,8 @@ struct Session {
     server: String,
     user: String,
     via_gw: bool,       // connected through an RD gateway
+    gw: String,         // that gateway's name
+    live: bool,         // has signed in
     dynres: bool,       // false with multimon
     last: (i32, i32),   // size last sent to the server
     retries: u8,
@@ -548,6 +553,7 @@ struct State {
     gws: Vec<SavedGw>,
     gw: GwCfg,
     update: String,
+    defui: String,       // the same, as chosen on the Settings page for new devices
     ui: String,          // last-used Display / Local Resources / Experience / Advanced settings
 	tried: String,       // version we last asked to install (stops update loops)
     no_persist: bool,    // settings came from a .rdp file or /f: don't overwrite last-used
@@ -559,7 +565,7 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State {
         main: HWND::default(), panels: vec![], sessions: vec![], next_id: 1,
         hist: vec![], devices: vec![], sort_by: SortBy::Name, sort_desc: false, view: 0, shown: vec![], creds: vec![], gws: vec![], gw: GwCfg::default(), update: String::new(),
-        ui: String::new(), no_persist: false, admin: false, win: None, tried: String::new(),
+        ui: String::new(), defui: String::new(), no_persist: false, admin: false, win: None, tried: String::new(),
         font: HFONT::default() });
 }
 
@@ -576,7 +582,7 @@ fn sys_exe(name: &str) -> std::path::PathBuf {
     std::path::Path::new(&dir).join(name)
 }
 
-// ================= log file: one file per day in %APPDATA%\rusty-mstsc\logs, 14 days kept (times are UTC) =================
+// ================= log file: one file per day in %APPDATA%\rusty-mstsc\logs, 7 days kept (times are UTC) =================
 fn log_dir() -> std::path::PathBuf { cfg_path().parent().map(|p| p.join("logs")).unwrap_or_default() }
 // civil date from days since 1970-01-01
 fn ymd(days: u64) -> (u64, u64, u64) {
@@ -604,10 +610,10 @@ fn log_line(msg: &str) {
         let _ = writeln!(f, "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC  {msg}", t / 3600, t / 60 % 60, t % 60);
     }
 }
-// deletes log files not written for 14 days
+// deletes log files not written for 7 days
 fn prune_logs() {
     let Ok(rd) = std::fs::read_dir(log_dir()) else { return };
-    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(14 * 86400);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 86400);
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !(name.starts_with("rusty-mstsc-") && name.ends_with(".log")) { continue; }
@@ -640,6 +646,7 @@ fn cfg_load() {
                 "hist" => if !g(0).contains(" (copy)") { st.hist.push(Hist { server: g(0), user: g(1), gw: g(2) }) },
                 "update" => st.update = g(0).trim().to_string(),
                 "ui" => st.ui = g(0).trim().to_string(),
+                "defui" => st.defui = g(0).trim().to_string(),
                 "tried" => st.tried = g(0).trim().to_string(),
                 "gw" => st.gw = GwCfg {
                     mode: g(0).parse().unwrap_or(2),
@@ -687,6 +694,7 @@ fn cfg_save() {
         for c in &st.creds { o += &format!("cred={}|{}|{}|{}|{}\n", c.id, clean_field(&c.name), clean_field(&c.user), enc_secret(&c.pass), c.mtime); }
         for g in &st.gws { o += &format!("savedgw={}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n", g.id, clean_field(&g.name), clean_field(&g.host), g.logon, g.bypass as i32, enc_secret(&g.token), g.cred, clean_field(&g.user), enc_secret(&g.pass), g.mtime); }
         if !st.update.is_empty() { o += &format!("update={}\n", clean_field(&st.update)); }
+        if !st.defui.is_empty() { o += &format!("defui={}\n", clean_field(&st.defui)); }
         if !st.ui.is_empty() { o += &format!("ui={}\n", clean_field(&st.ui)); }
         if !st.tried.is_empty() { o += &format!("tried={}\n", clean_field(&st.tried)); }
         // last RD Gateway settings; token is DPAPI-encrypted (current Windows user only)
@@ -760,7 +768,10 @@ unsafe fn set_check(h: HWND, id: isize, on: bool) {
 }
 // the bottom line: what to correct, and what was saved or removed. Connection results are not shown there: failures
 // have their own box, and everything goes to the log
-unsafe fn set_status(h: HWND, s: &str) { set_text(h, ID_STATUS, s); }
+unsafe fn set_status(h: HWND, s: &str) {
+    // the drawer covers the bottom line, so it has a line of its own
+    if drawer_open() { set_text(h, ID_DSTAT, s); } else { set_text(h, ID_STATUS, s); }
+}
 // a problem: on the status line and in the log
 unsafe fn set_error(h: HWND, s: &str) { log_line(s); set_status(h, s); }
 unsafe fn csel(h: HWND, id: isize) -> i32 { SendMessageW(ctl(h, id), CB_GETCURSEL, None, None).0 as i32 }
@@ -800,23 +811,135 @@ unsafe fn combo_fill(c: HWND, items: &[&str], sel: usize) {
 }
 
 // panel window: white page that hosts a tab's controls, forwards notifications to main
+// ================= the connection form: Quick Connect, Settings, and the Edit / Add Device drawer =================
+// There is one set of controls. `layout_form` places the ones a page needs and hides the others; labels, cards and
+// the frames of text boxes are painted from the same layout. The host window holds them all: it is part of the main
+// window for Quick Connect and Settings, and moves into the drawer window for Edit Device and Add Device.
+const TAB_NAMES: [&str; 4] = ["Display", "Local Resources", "Experience", "Advanced"];
+const TAB_ICONS: [&str; 4] = ["\u{E7F4}", "\u{E81E}", "\u{E9E9}", "\u{EA18}"];
+const DEPTHS: [&str; 4] = ["15-bit", "16-bit", "24-bit", "32-bit"];
+const DRAWER_W: i32 = 448;
+const DRAWER_BAR: i32 = 64; // height of the drawer's top and bottom bars
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ink { Text, Muted, Subtle, Accent }
+#[derive(Clone, PartialEq)]
+enum It {
+    Card(RECT, bool),   // a rounded box; true: red tint
+    Field(RECT, isize), // the frame of a text box
+    Line(RECT),
+    Text { x: i32, y: i32, right: bool, s: String, px: i32, weight: i32, face: &'static str, ink: Ink },
+}
+#[derive(Clone, PartialEq, Default)]
+struct Lay { it: Vec<It>, put: Vec<(isize, RECT)>, scroll: i32 }
+impl Lay {
+    fn r(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        let t = sc(y) - self.scroll;
+        RECT { left: sc(x), top: t, right: sc(x + w), bottom: t + sc(h) }
+    }
+    fn txt(&mut self, x: i32, y: i32, s: &str, px: i32, weight: i32, ink: Ink) {
+        self.it.push(It::Text { x: sc(x), y: sc(y) - self.scroll, right: false, s: s.into(), px, weight, face: "Segoe UI", ink });
+    }
+    fn txt_r(&mut self, x: i32, y: i32, s: &str, px: i32, ink: Ink) {
+        self.it.push(It::Text { x: sc(x), y: sc(y) - self.scroll, right: true, s: s.into(), px, weight: 400, face: "Segoe UI", ink });
+    }
+    fn icon(&mut self, x: i32, y: i32, s: &str) {
+        self.it.push(It::Text { x: sc(x), y: sc(y) - self.scroll, right: false, s: s.into(), px: 15, weight: 400, face: "Segoe MDL2 Assets", ink: Ink::Accent });
+    }
+    fn lab(&mut self, x: i32, y: i32, s: &str) { self.txt(x, y, s, 12, 400, Ink::Muted); }
+    fn card(&mut self, x: i32, y: i32, w: i32, h: i32) { let r = self.r(x, y, w, h); self.it.push(It::Card(r, false)); }
+    fn line(&mut self, x: i32, y: i32, w: i32) { let mut r = self.r(x, y, w, 1); r.bottom = r.top + 1; self.it.push(It::Line(r)); }
+    fn put(&mut self, id: isize, x: i32, y: i32, w: i32, h: i32) { let r = self.r(x, y, w, h); self.put.push((id, r)); }
+    // a text box: the frame is 32 high, the edit control sits inside it
+    fn field(&mut self, id: isize, x: i32, y: i32, w: i32) {
+        let r = self.r(x, y, w, 32);
+        self.it.push(It::Field(r, id));
+        self.put(id, x + 10, y + 7, w - 20, 18);
+    }
+    fn combo(&mut self, id: isize, x: i32, y: i32, w: i32) { self.put(id, x, y, w, 260); } // the height includes the open list
+}
+
+thread_local! {
+    static LAYOUT: RefCell<Lay> = RefCell::new(Lay::default());
+    static FORM_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FORM_SCROLL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    // the form is lent out for connecting a saved device: what it holds is not the user's Quick Connect or Settings
+    static LENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WINS: std::cell::Cell<(isize, isize, isize)> = const { std::cell::Cell::new((0, 0, 0)) }; // host, drawer, shade
+}
+fn host_win() -> HWND { HWND(WINS.with(|w| w.get()).0 as *mut c_void) }
+fn drawer_win() -> HWND { HWND(WINS.with(|w| w.get()).1 as *mut c_void) }
+fn shade_win() -> HWND { HWND(WINS.with(|w| w.get()).2 as *mut c_void) }
+fn drawer_open() -> bool { matches!(FORM_PAGE.with(|f| f.get()), PAGE_EDIT | PAGE_ADD) }
+
+const SWITCHES: [(isize, &str, &str); 11] = [
+    (ID_MON, "Use all my monitors", "Spread the session over every display"),
+    (ID_BAR, "Display the connection bar", "Show the top control bar when in full screen"),
+    (ID_PRINT, "Printers", "Use this computer's printers"),
+    (ID_CLIP, "Clipboard", "Copy and paste between the computers"),
+    (ID_DRIVES, "Drives", "Share this computer's drives"),
+    (ID_SMART, "Smart cards", "Use this computer's smart card readers"),
+    (ID_MIC, "Microphone", "Record from this computer"),
+    (ID_WEBAUTHN, "WebAuthn", "Windows Hello and security keys"),
+    (ID_BMP, "Persistent bitmap caching", "Uses less bandwidth for repeated images"),
+    (ID_RECON, "Reconnect if the connection is dropped", "Tries again after a network problem"),
+    (ID_ADMIN, "Admin mode", "Connect to the administrative session"),
+];
+
 unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
+        // always to the main window, also while the form is in the drawer
         WM_COMMAND | WM_HSCROLL => {
-            let p = GetParent(h).unwrap_or_default();
-            SendMessageW(p, m, Some(w), Some(l))
+            let note = (w.0 >> 16) as u32;
+            // a text box got or lost the focus: its frame changes colour
+            if m == WM_COMMAND && (note == 0x100 || note == 0x200) { let _ = InvalidateRect(Some(h), None, false); }
+            SendMessageW(ST.with(|s| s.borrow().main), m, Some(w), Some(l))
         }
-        WM_ERASEBKGND => { paint_page(h, HDC(w.0 as *mut c_void)); LRESULT(1) }
-        // labels and text boxes always get a solid background: the page is clipped around its controls,
-        // so a see-through label would show whatever was on the screen before
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+            let ob = SelectObject(mem, HGDIOBJ(bmp.0));
+            paint_form(mem, rc);
+            let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, ob);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        // a click on the frame around a text box goes to the text box
+        WM_LBUTTONDOWN => {
+            let (x, y) = ((l.0 & 0xffff) as i16 as i32, ((l.0 >> 16) & 0xffff) as i16 as i32);
+            let hit = LAYOUT.with(|k| k.borrow().it.iter().find_map(|i| match i {
+                It::Field(r, id) if x >= r.left && x < r.right && y >= r.top && y < r.bottom => Some(*id), _ => None }));
+            if let Some(id) = hit { let _ = SetFocus(Some(ctl(h, id))); }
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+            let _ = GetScrollInfo(h, SB_VERT, &mut si);
+            let to = match SCROLLBAR_COMMAND((w.0 & 0xffff) as i32) {
+                SB_LINEUP => si.nPos - sc(40), SB_LINEDOWN => si.nPos + sc(40),
+                SB_PAGEUP => si.nPos - si.nPage as i32, SB_PAGEDOWN => si.nPos + si.nPage as i32,
+                SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
+                _ => return LRESULT(0),
+            };
+            scroll_form(to);
+            LRESULT(0)
+        }
+        // labels and text boxes always get a solid background
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(w.0 as *mut c_void);
             let c = HWND(l.0 as *mut c_void);
             let p = pal();
-            let on = IsWindowEnabled(c).as_bool();
-            let field = m == WM_CTLCOLOREDIT || m == WM_CTLCOLORLISTBOX || class_is(c, "edit");
-            let bg = if field { if on { p.surface } else { p.bg } } else { behind(c) };
-            SetTextColor(hdc, if on { p.text } else { p.muted });
+            let id = GetDlgCtrlID(c) as isize;
+            let bg = if m == WM_CTLCOLORSTATIC { behind(c) } else { p.surface };
+            SetTextColor(hdc, match id { ID_SIZELBL | ID_DSTAT => p.nav_active_text, ID_SUMMARY => p.muted, _ => p.text });
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, bg);
             LRESULT(static_brush(bg).0 as isize)
@@ -825,162 +948,520 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
     }
 }
 
-const TAB_NAMES: [&str; 4] = ["General", "Display", "Local Resources", "Experience"];
-const PX: i32 = 166;
-const PY: i32 = 112;
-const PW: i32 = 384;
-const PH: i32 = 460;
+// a frame around a text box; red while the text box has the focus
+unsafe fn paint_field(dc: HDC, r: RECT, edit: HWND) {
+    let p = pal();
+    round_box(dc, r, Some(p.surface), Some(if GetFocus() == edit { p.accent } else { p.border }), sc(8));
+}
+
+unsafe fn paint_form(dc: HDC, rc: RECT) {
+    let p = pal();
+    fill_col(dc, rc, if drawer_open() { p.surface } else { p.bg });
+    SetBkMode(dc, TRANSPARENT);
+    let lay = LAYOUT.with(|l| l.borrow().clone());
+    for i in &lay.it {
+        match i {
+            It::Card(r, tint) => round_box(dc, *r, Some(if *tint { p.sel_bg } else { p.surface }), Some(if *tint { p.hover_border } else { p.border }), sc(12)),
+            It::Field(r, id) => paint_field(dc, *r, ctl(host_win(), *id)),
+            It::Line(r) => fill_col(dc, *r, p.border),
+            It::Text { x, y, right, s, px, weight, face, ink } => {
+                SelectObject(dc, HGDIOBJ(ui_font(*px, *weight, face).0));
+                let x = if *right { x - text_sz(dc, s).cx } else { *x };
+                draw_text(dc, x, *y, s, match ink { Ink::Text => p.text, Ink::Muted => p.muted, Ink::Subtle => p.subtle, Ink::Accent => p.accent });
+            }
+        }
+    }
+}
+
+// the gateway fields for a gateway typed on the form; returns the y below them
+unsafe fn lay_gateway(l: &mut Lay, h: HWND, x: i32, mut y: i32, w: i32, two: bool) -> i32 {
+    let logon = csel(h, ID_GWLOGON).clamp(0, 5);
+    let half = if two { (w - 16) / 2 } else { w };
+    let next = |y: i32| if two { y } else { y + 58 };
+    let x2 = if two { x + half + 16 } else { x };
+    l.lab(x, y, "Gateway server");
+    l.field(ID_GWSRV, x, y + 18, half);
+    y = next(y);
+    l.lab(x2, y, "Logon method");
+    l.combo(ID_GWLOGON, x2, y + 18, half);
+    y += 58;
+    match logon {
+        3 => { l.lab(x, y, "Gateway access token"); l.field(ID_GWTOK, x, y + 18, w); y += 58; }
+        4 => { l.lab(x, y, "Saved credential"); l.combo(ID_GWCRED, x, y + 18, w); y += 58; }
+        5 => {
+            l.lab(x, y, "Gateway user name");
+            l.field(ID_GWUSER, x, y + 18, half);
+            y = next(y);
+            l.lab(x2, y, "Gateway password");
+            l.field(ID_GWPASS, x2, y + 18, half);
+            y += 58;
+        }
+        _ => {}
+    }
+    l.put(ID_GWBYPASS, x, y, w, 22);
+    y + 30
+}
+
+// switches one under the other, or in two columns
+fn lay_switches(l: &mut Lay, ids: &[isize], x: i32, y: i32, w: i32, cols: i32, hh: i32) -> i32 {
+    let cw = (w - 12 * (cols - 1)) / cols;
+    for (i, id) in ids.iter().enumerate() {
+        let i = i as i32;
+        l.put(*id, x + (i % cols) * (cw + 12), y + (i / cols) * (hh + 8), cw, hh);
+    }
+    y + (ids.len() as i32 + cols - 1) / cols * (hh + 8)
+}
+
+// the size slider and colour depth
+fn lay_size(l: &mut Lay, x: i32, y: i32, w: i32) -> i32 {
+    l.put(ID_SLIDER, x - 8, y, w + 16, 26);
+    l.txt(x, y + 30, "640\u{d7}480", 11, 400, Ink::Subtle);
+    l.txt_r(x + w / 2 + 28, y + 30, "1280\u{d7}1024", 11, Ink::Subtle);
+    l.txt_r(x + w, y + 30, "Full screen", 11, Ink::Subtle);
+    l.lab(x, y + 54, "Color Depth");
+    let bw = (w - 24) / 4;
+    for i in 0..4 { l.put(ID_DEPTH0 + i as isize, x + i * (bw + 8), y + 73, bw, 30); }
+    y + 103
+}
+
+// the open settings tab; returns the y below it
+fn lay_tab(l: &mut Lay, x: i32, y: i32, w: i32, drawer: bool) -> i32 {
+    let wide = !drawer && w >= 600;
+    let hh = if drawer { 42 } else { 60 };
+    match FORM_TAB.with(|t| t.get()) {
+        0 if drawer => {
+            l.lab(x, y + 6, "Resolution");
+            let r = l.r(x + w - 124, y, 124, 26);
+            l.it.push(It::Card(r, true));
+            l.put(ID_SIZELBL, x + w - 122, y + 2, 120, 22);
+            let y = lay_size(l, x, y + 34, w) + 12;
+            lay_switches(l, &[ID_MON, ID_BAR], x, y, w, 1, hh)
+        }
+        0 => {
+            let cw = if wide { (w - 16) / 2 } else { w };
+            l.card(x, y, cw, 186);
+            l.txt(x + 17, y + 15, "Display Configuration", 14, 600, Ink::Text);
+            l.txt(x + 17, y + 36, "All the way right is full screen", 12, 400, Ink::Subtle);
+            let r = l.r(x + cw - 141, y + 20, 124, 28);
+            l.it.push(It::Card(r, true));
+            l.put(ID_SIZELBL, x + cw - 139, y + 22, 120, 24);
+            lay_size(l, x + 17, y + 64, cw - 34);
+            if wide {
+                lay_switches(l, &[ID_MON, ID_BAR], x + cw + 16, y, cw, 1, hh);
+                y + 198
+            } else {
+                lay_switches(l, &[ID_MON, ID_BAR], x, y + 198, w, 1, hh)
+            }
+        }
+        1 => {
+            let half = if wide { (w - 34 - 16) / 2 } else if drawer { w } else { w - 34 };
+            let (ix, iy) = if drawer { (x, y) } else { (x + 17, y + 14) };
+            if !drawer { l.card(x, y, w, if wide { 78 } else { 136 }); }
+            l.lab(ix, iy, "Remote audio");
+            l.combo(ID_AUDIO, ix, iy + 18, half);
+            let (kx, ky) = if wide { (ix + half + 16, iy) } else { (ix, iy + 58) };
+            l.lab(kx, ky, "Apply Windows key combinations");
+            l.combo(ID_KEYB, kx, ky + 18, half);
+            let y = if drawer { ky + 62 } else { ky + 76 };
+            lay_switches(l, &[ID_PRINT, ID_CLIP, ID_DRIVES, ID_SMART, ID_MIC, ID_WEBAUTHN], x, y, w, if wide { 2 } else { 1 }, hh)
+        }
+        2 => {
+            let cols = if wide { 2 } else { 1 };
+            let rows = 6 / cols;
+            let (ix, iy, iw) = if drawer { (x, y, w) } else { (x + 17, y + 14, w - 34) };
+            if !drawer { l.card(x, y, w, 80 + rows * 26); }
+            l.lab(ix, iy, "Connection speed");
+            l.combo(ID_PERF, ix, iy + 18, iw.min(420));
+            for i in 0..6 { l.put(ID_F0 + i as isize, ix + (i % cols) * (iw / cols), iy + 60 + (i / cols) * 26, iw / cols - 6, 22); }
+            let y = if drawer { iy + 66 + rows * 26 } else { y + 92 + rows * 26 };
+            lay_switches(l, &[ID_BMP, ID_RECON], x, y, w, if wide { 2 } else { 1 }, hh)
+        }
+        _ => {
+            let (ix, iy, iw) = if drawer { (x, y, w) } else { (x + 17, y + 14, w - 34) };
+            if !drawer { l.card(x, y, w, 78); }
+            l.lab(ix, iy, "If the computer cannot prove its identity");
+            l.combo(ID_AUTH, ix, iy + 18, iw.min(420));
+            lay_switches(l, &[ID_ADMIN], x, if drawer { iy + 62 } else { y + 90 }, w, 1, hh)
+        }
+    }
+}
+
+// the row of settings tabs in its frame
+fn lay_tabs(l: &mut Lay, x: i32, y: i32, w: i32) -> i32 {
+    let widths = [96, 136, 112, 108];
+    l.card(x, y, (widths.iter().sum::<i32>() + 10).min(w), 40);
+    let mut tx = x + 5;
+    for (i, tw) in widths.iter().enumerate() { l.put(ID_TAB0 + i as isize, tx, y + 5, *tw, 30); tx += tw; }
+    y + 52
+}
+
+unsafe fn layout_form(h: HWND) {
+    let host = host_win();
+    let page = FORM_PAGE.with(|f| f.get());
+    let drawer = drawer_open();
+    if host.0.is_null() || LENT.with(|l| l.get()) || !(drawer || matches!(cur_view(), 0 | 5)) { return; }
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(host, &mut wr);
+    let (pw, ph) = (wr.right - wr.left, wr.bottom - wr.top);
+    let inline_gw = FORM_GW.with(|c| c.get()) == GW_INLINE;
+    let build = |scroll: i32, bar: bool| -> (Lay, i32) {
+        let mut l = Lay { scroll, ..Default::default() };
+        let full = (pw - if bar { GetSystemMetrics(SM_CXVSCROLL) } else { 0 }) * 96 / dpi();
+        if drawer {
+            let (x, w) = (20, full - 40);
+            l.lab(x, 14, "Friendly Name");
+            l.field(ID_FRIENDLY, x, 32, w);
+            l.lab(x, 76, "Computer / Server *");
+            l.field(ID_SERVER, x, 94, w);
+            // credentials
+            let up = FORM_CRED.with(|c| c.get()) == CRED_INLINE;
+            let ch = if up { 202 } else { 86 };
+            l.card(x, 140, w, ch);
+            l.txt(x + 15, 153, "Credentials", 13, 600, Ink::Text);
+            l.combo(ID_USER, x + 15, 178, w - 30);
+            if up {
+                l.lab(x + 15, 222, "User name");
+                l.field(ID_UPWD_USER, x + 15, 240, w - 30);
+                l.lab(x + 15, 280, "Password");
+                l.field(ID_UPWD_PASS, x + 15, 298, w - 30);
+            }
+            // gateway: the card is as high as the fields need
+            let y = 140 + ch + 12;
+            let mut g = Lay { scroll, ..Default::default() };
+            g.txt(x + 15, y + 13, "RD Gateway", 13, 600, Ink::Text);
+            g.combo(ID_GWSEL, x + 15, y + 38, w - 30);
+            let end = if inline_gw { lay_gateway(&mut g, h, x + 15, y + 82, w - 30, false) } else { y + 86 };
+            l.card(x, y, w, end - y);
+            l.it.append(&mut g.it);
+            l.put.append(&mut g.put);
+            // settings of this device
+            let y = end + 12;
+            let mut g = Lay { scroll, ..Default::default() };
+            g.txt(x + 15, y + 13, "Device Settings", 13, 600, Ink::Text);
+            g.txt_r(x + w - 15, y + 14, "For this device only", 12, Ink::Subtle);
+            let tw = (w - 30 - 18) / 4;
+            for i in 0..4 { g.put(ID_TAB0 + i as isize, x + 15 + i * (tw + 6), y + 40, tw, 28); }
+            let end = lay_tab(&mut g, x + 15, y + 84, w - 30, true) + 8;
+            l.card(x, y, w, end - y);
+            l.it.append(&mut g.it);
+            l.put.append(&mut g.put);
+            return (l, end + 16);
+        }
+        let (x, w) = (CONTENT_X - SIDE_W - 1, full - (CONTENT_X - SIDE_W - 1) - 24);
+        let y = if page == PAGE_SET { 8 } else {
+            let mut g = Lay { scroll, ..Default::default() };
+            let (gx, gw) = (x + 20, w - 40);
+            let f = (gw - 32) / 3;
+            for (i, (t, id)) in [("Computer / Server", ID_SERVER), ("User name", ID_UPWD_USER), ("Password", ID_UPWD_PASS)].into_iter().enumerate() {
+                let fx = gx + i as i32 * (f + 16);
+                g.lab(fx, 24, t);
+                g.field(id, fx, 43, f);
+            }
+            g.line(gx, 90, gw);
+            g.icon(gx, 108, "\u{EA18}");
+            g.txt(gx + 24, 106, "RD Gateway", 13, 600, Ink::Text);
+            g.combo(ID_GWSEL, gx + gw - 220, 100, 220);
+            let y = if inline_gw { lay_gateway(&mut g, h, gx, 146, gw, true) } else { 144 };
+            g.icon(gx, y + 8, "\u{E950}");
+            g.put(ID_SUMMARY, gx + 24, y + 7, gw - 24 - 240, 20);
+            g.put(ID_SAVEAS, gx + gw - 224, y, 118, 32);
+            g.put(ID_CONNECT, gx + gw - 98, y, 98, 32);
+            l.card(x, 8, w, y + 52 - 8);
+            l.it.append(&mut g.it);
+            l.put.append(&mut g.put);
+            let y = y + 74;
+            l.txt(x, y, "Session Settings", 14, 600, Ink::Text);
+            l.txt(x, y + 22, "Used only by Quick Connect. Defaults for new devices are under Settings.", 12, 400, Ink::Subtle);
+            y + 46
+        };
+        let y = lay_tabs(&mut l, x, y, w);
+        let mut y = lay_tab(&mut l, x, y, w, false);
+        if page == PAGE_SET {
+            l.txt(x, y + 16, "Appearance", 14, 600, Ink::Text);
+            l.card(x, y + 42, w, 64);
+            l.txt(x + 17, y + 65, "Theme", 13, 400, Ink::Text);
+            l.combo(ID_THEMESEL, x + w - 217, y + 58, 200);
+            y += 130;
+            l.txt(x, y, "About", 14, 600, Ink::Text);
+            l.card(x, y + 26, w, 66);
+            l.txt(x + 17, y + 41, concat!("rusty-mstsc ", env!("CARGO_PKG_VERSION")), 13, 600, Ink::Text);
+            l.txt(x + 17, y + 61, "Logs are kept for 7 days.", 12, 400, Ink::Subtle);
+            l.put(ID_LOGLAST, x + w - 17 - 150 - 10 - 116, y + 43, 116, 32);
+            l.put(ID_LOGDIR, x + w - 17 - 150, y + 43, 150, 32);
+            y += 104;
+        }
+        (l, y + 12)
+    };
+    // the height decides whether a scroll bar is needed, and that changes the width
+    let bar = sc(build(0, false).1) > ph;
+    let total = sc(build(0, bar).1);
+    let scroll = FORM_SCROLL.with(|s| s.get()).clamp(0, (total - ph).max(0));
+    FORM_SCROLL.with(|s| s.set(scroll));
+    let lay = build(scroll, bar).0;
+    let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: (total - 1).max(0), nPage: ph.max(0) as u32, nPos: scroll, nTrackPos: 0 };
+    SetScrollInfo(host, SB_VERT, &si, true);
+    if LAYOUT.with(|k| *k.borrow() == lay) { return; }
+    let put = lay.put.clone();
+    LAYOUT.with(|k| *k.borrow_mut() = lay);
+    let mut c = GetWindow(host, GW_CHILD).unwrap_or_default();
+    while !c.0.is_null() {
+        let id = GetDlgCtrlID(c) as isize;
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        let _ = match put.iter().find(|(i, _)| *i == id) {
+            Some((_, r)) => SetWindowPos(c, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags | SWP_SHOWWINDOW),
+            None => SetWindowPos(c, None, 0, 0, 0, 0, flags | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW),
+        };
+        c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
+    }
+    repaint_tree(host);
+}
+
+unsafe fn scroll_form(to: i32) {
+    FORM_SCROLL.with(|s| s.set(to));
+    layout_form(ST.with(|s| s.borrow().main));
+}
+// the mouse wheel over the form scrolls it (and does not change a drop-down list by accident)
+unsafe fn wheel_form(msg: &MSG) -> bool {
+    let host = host_win();
+    let mut r = RECT::default();
+    if msg.message != WM_MOUSEWHEEL || !IsWindowVisible(host).as_bool() || GetWindowRect(host, &mut r).is_err() { return false; }
+    if msg.pt.x < r.left || msg.pt.x >= r.right || msg.pt.y < r.top || msg.pt.y >= r.bottom { return false; }
+    let f = GetFocus();
+    if class_is(f, "combobox") && SendMessageW(f, 0x157, None, None).0 != 0 { return false; } // CB_GETDROPPEDSTATE
+    let d = ((msg.wParam.0 >> 16) & 0xffff) as i16 as i32;
+    scroll_form(FORM_SCROLL.with(|s| s.get()) - d * sc(60) / 120);
+    true
+}
+// after the Tab key: scrolls to the control that has the focus
+unsafe fn show_focus() {
+    let (f, host) = (GetFocus(), host_win());
+    if GetParent(f).unwrap_or_default() != host { return; }
+    let r = rect_in_parent(f);
+    let mut c = RECT::default();
+    let _ = GetClientRect(host, &mut c);
+    let s = FORM_SCROLL.with(|s| s.get());
+    if r.top < sc(30) { scroll_form(s + r.top - sc(30)); }
+    else if r.bottom > c.bottom - sc(12) { scroll_form(s + r.bottom - c.bottom + sc(12)); }
+}
 
 unsafe fn create_controls(h: HWND) {
     let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
-        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES | ICC_BAR_CLASSES | ICC_LINK_CLASS | ICC_LISTVIEW_CLASSES,
-    });
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES | ICC_LINK_CLASS });
     let hi = GetModuleHandleW(None).unwrap();
-    let pc = WNDCLASSW {
-        lpfnWndProc: Some(panel_proc), hInstance: hi.into(), lpszClassName: w!("RmPanel"),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), // without one the busy cursor from the start stays on
-        hbrBackground: GetSysColorBrush(COLOR_WINDOW), ..Default::default()
-    };
-    RegisterClassW(&pc);
+    let arrow = LoadCursorW(None, IDC_ARROW).unwrap(); // without one the busy cursor from the start stays on
+    for (name, proc) in [(w!("RmPanel"), panel_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (w!("RmDrawer"), drawer_proc), (w!("RmShade"), shade_proc)] {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: name, hCursor: arrow, ..Default::default() });
+    }
+    ST.with(|s| s.borrow_mut().font = ui_font(12, 400, "Segoe UI"));
+    let p = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmPanel"), w!(""), WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL,
+        0, 0, 10, 10, Some(h), None, Some(hi.into()), None).unwrap();
+    // the drawer and the shade over the main window belong to the main window: they stay above it and are minimised with it
+    let d = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmDrawer"), w!("Edit Device"), WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, 10, 10, Some(h), None, Some(hi.into()), None).unwrap();
+    let shade = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("RmShade"), w!(""), WS_POPUP,
+        0, 0, 10, 10, Some(h), None, Some(hi.into()), None).unwrap();
+    let _ = SetLayeredWindowAttributes(shade, COLORREF(0), 128, LWA_ALPHA);
+    WINS.with(|w| w.set((p.0 as isize, d.0 as isize, shade.0 as isize)));
+    ST.with(|s| s.borrow_mut().panels = vec![p, d]);
 
-    let font = ui_font(12, 400, "Segoe UI");
-    ST.with(|s| s.borrow_mut().font = font);
-
-    // tab control
-    let tab = mk(h, "SysTabControl32", "", (WS_CLIPSIBLINGS | WS_TABSTOP).0, CONTENT_X, 124, 406, 512, ID_TAB);
-    for (i, t) in TAB_NAMES.iter().enumerate() {
-        let mut w = wide(t);
-        let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(w.as_mut_ptr()), ..Default::default() };
-        SendMessageW(tab, TCM_INSERTITEMW, Some(WPARAM(i)), Some(LPARAM(&item as *const _ as isize)));
-    }
-    let mut panels = vec![];
-    for _ in 0..4 {
-        let p = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmPanel"), w!(""),
-            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, sc(PX), sc(PY), sc(PW), sc(PH), Some(h), None, Some(hi.into()), None).unwrap();
-        panels.push(p);
-    }
-    ST.with(|s| s.borrow_mut().panels = panels.clone());
-    // move the pages into the tab's display area, so they do not cover the tab headers
-    let mut dr = RECT { left: 0, top: 0, right: sc(406), bottom: sc(512) };
-    SendMessageW(tab, TCM_ADJUSTRECT, Some(WPARAM(0)), Some(LPARAM(&mut dr as *mut RECT as isize)));
-    for p in &panels {
-        let _ = MoveWindow(*p, sc(CONTENT_X) + dr.left, sc(124) + dr.top, dr.right - dr.left, dr.bottom - dr.top, true);
-    }
-    // the tab control goes below the pages; above them it would paint its empty body over them
-    let _ = SetWindowPos(tab, panels.last().copied(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    let (chk, grp, dl) = (3u32, 7u32, 3u32 | WS_VSCROLL.0);
     let t = WS_TABSTOP.0;
-
-    // ---- General ----
-    // every row keeps its place; rows the current choices do not use are greyed out
-    let p = panels[0];
-    let ed = 0x80 | 0x0080_0000 | t; // edit box: auto-scroll, border, tab stop
-    mk(p, "BUTTON", "Logon settings", grp, 8, 4, 364, 232, ID_GRP_LOGON);
-    mk(p, "STATIC", "Enter the name of the remote computer.", 0, 24, 20, 340, 18, ID_L_HINT);
-    mk(p, "STATIC", "Computer:", 0, 24, 46, 86, 18, ID_L_COMP);
-    mk(p, "EDIT", "", ed, 112, 42, 250, 22, ID_SERVER);
-    mk(p, "STATIC", "Friendly name (optional):", 0, 24, 74, 148, 18, ID_L_FRIEND);
-    mk(p, "EDIT", "", ed, 176, 70, 186, 22, ID_FRIENDLY);
-    mk(p, "STATIC", "Credential:", 0, 24, 102, 86, 18, ID_L_CRED);
-    mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 112, 98, 250, 160, ID_USER);
-    mk(p, "STATIC", "User name:", 0, 24, 130, 86, 18, ID_L_UUSER);
-    mk(p, "EDIT", "", ed, 112, 126, 250, 22, ID_UPWD_USER);
-    mk(p, "STATIC", "Password:", 0, 24, 158, 86, 18, ID_L_UPWD);
-    mk(p, "EDIT", "", ed | 0x20, 112, 154, 250, 22, ID_UPWD_PASS);
-    mk(p, "STATIC", "Server authentication:", 0, 24, 186, 130, 18, ID_L_AUTH);
-    let c = mk(p, "COMBOBOX", "", dl | t, 160, 182, 202, 100, ID_AUTH);
-    combo_fill(c, &["Connect and don't warn me", "Do not connect", "Warn me"], 2);
-    mk(p, "BUTTON", "Admin mode", chk | t, 24, 210, 340, 20, ID_ADMIN);
-    mk(p, "BUTTON", "Gateway", grp, 8, 244, 364, 212, ID_GRP_GW);
-    mk(p, "STATIC", "Gateway:", 0, 24, 266, 86, 18, ID_L_GW);
-    mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 112, 262, 250, 160, ID_GWSEL);
-    mk(p, "STATIC", "Server name:", 0, 24, 294, 86, 18, ID_L_GWSRV);
-    mk(p, "EDIT", "", ed, 112, 290, 250, 22, ID_GWSRV);
-    mk(p, "STATIC", "Logon method:", 0, 24, 322, 86, 18, ID_L_GWLOGON);
-    let gl = mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 112, 318, 250, 160, ID_GWLOGON);
-    combo_fill(gl, &GW_LOGON, 0);
-    mk(p, "STATIC", "Access token:", 0, 24, 350, 86, 18, ID_L_GWTOK);
-    mk(p, "EDIT", "", ed | 0x20, 112, 346, 250, 22, ID_GWTOK);
-    mk(p, "STATIC", "Credential:", 0, 24, 350, 86, 18, ID_L_GWCRED);
-    mk(p, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 112, 346, 250, 160, ID_GWCRED);
-    mk(p, "STATIC", "User name:", 0, 24, 378, 86, 18, ID_L_GWUSER);
-    mk(p, "EDIT", "", ed, 112, 374, 250, 22, ID_GWUSER);
-    mk(p, "STATIC", "Password:", 0, 24, 406, 86, 18, ID_L_GWPASS);
-    mk(p, "EDIT", "", ed | 0x20, 112, 402, 250, 22, ID_GWPASS);
-    mk(p, "BUTTON", "Bypass RD Gateway for local addresses", chk | t, 24, 432, 340, 20, ID_GWBYPASS);
-    mk(p, "BUTTON", "Save this connection when connecting", chk | t, 24, 464, 340, 20, ID_SAVECONN);
-    general_layout(h);
-
-    // ---- Display ----
-    let p = panels[1];
-    mk(p, "BUTTON", "Display configuration", grp, 8, 4, 364, 150, 0);
-    mk(p, "STATIC", "Choose the size of your remote desktop. Drag the slider all the way to the right to use the full screen.", 0, 24, 22, 340, 34, 0);
-    mk(p, "STATIC", "Small", 0, 24, 66, 40, 18, 0);
-    let sl = mk(p, "msctls_trackbar32", "", 1 | t, 66, 60, 230, 30, ID_SLIDER);
+    let (chk, dl, ed) = (3 | t, 3 | WS_VSCROLL.0 | t, 0x80 | t);
+    // "Edit" without a border of its own: the form paints the frame
+    let edit = |id: isize, pass: bool, hint: &str| {
+        let c = mk(p, "Edit", "", ed | if pass { 0x20 } else { 0 }, 0, 0, 10, 18, id);
+        let cue = wide(hint);
+        SendMessageW(c, 0x1501, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize))); // EM_SETCUEBANNER
+    };
+    // created in the order the Tab key follows
+    edit(ID_FRIENDLY, false, "Optional");
+    edit(ID_SERVER, false, "10.0.12.45 or pc.example.com");
+    mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_USER);
+    edit(ID_UPWD_USER, false, "DOMAIN\\username");
+    edit(ID_UPWD_PASS, true, "Password");
+    mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_GWSEL);
+    edit(ID_GWSRV, false, "gateway.example.com");
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_GWLOGON), &GW_LOGON, 0);
+    edit(ID_GWTOK, true, "Access token");
+    mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_GWCRED);
+    edit(ID_GWUSER, false, "DOMAIN\\username");
+    edit(ID_GWPASS, true, "Password");
+    mk(p, "BUTTON", "Bypass RD Gateway for local addresses", chk, 0, 0, 10, 20, ID_GWBYPASS);
+    mk(p, "STATIC", "", 0x4000, 0, 0, 10, 20, ID_SUMMARY); // SS_ENDELLIPSIS
+    mk(p, "BUTTON", "Save as Device", t, 0, 0, 10, 30, ID_SAVEAS);
+    mk(p, "BUTTON", "Connect", 1 | t, 0, 0, 10, 30, ID_CONNECT);
+    for (i, n) in TAB_NAMES.iter().enumerate() { mk(p, "BUTTON", n, t, 0, 0, 10, 30, ID_TAB0 + i as isize); }
+    let sl = mk(p, "msctls_trackbar32", "", 0x10 | t, 0, 0, 10, 26, ID_SLIDER); // TBS_NOTICKS
     SendMessageW(sl, 0x406, Some(WPARAM(1)), Some(LPARAM(8 << 16)));
     SendMessageW(sl, 0x405, Some(WPARAM(1)), Some(LPARAM(8)));
-    mk(p, "STATIC", "Large", 0, 304, 66, 50, 18, 0);
-    mk(p, "STATIC", "Full Screen", 1, 24, 94, 340, 18, ID_SIZELBL);
-    mk(p, "BUTTON", "Use all my monitors for the remote session", chk | t, 24, 120, 330, 20, ID_MON);
-    mk(p, "BUTTON", "Colors", grp, 8, 164, 364, 84, 0);
-    mk(p, "STATIC", "Choose the color depth of the remote session.", 0, 24, 182, 340, 18, 0);
-    let c = mk(p, "COMBOBOX", "", dl | t, 24, 206, 220, 120, ID_COLOR);
-    combo_fill(c, &["High Color (15 bit)", "High Color (16 bit)", "True Color (24 bit)", "Highest Quality (32 bit)"], 3);
-    mk(p, "BUTTON", "Display the connection bar when I use the full screen", chk | t, 8, 262, 360, 20, ID_BAR);
-    set_check(h, ID_BAR, true);
-
-    // ---- Local Resources ----
-    let p = panels[2];
-    mk(p, "BUTTON", "Remote audio", grp, 8, 4, 364, 78, 0);
-    mk(p, "STATIC", "Configure remote audio settings.", 0, 24, 22, 340, 16, 0);
-    let c = mk(p, "COMBOBOX", "", dl | t, 24, 44, 236, 120, ID_AUDIO);
-    combo_fill(c, &["Play on this computer", "Play on remote computer", "Do not play"], 0);
-    mk(p, "BUTTON", "Microphone", chk | t, 270, 45, 98, 20, ID_MIC);
-    mk(p, "BUTTON", "Keyboard", grp, 8, 92, 364, 84, 0);
-    mk(p, "STATIC", "Apply Windows key combinations:", 0, 24, 110, 340, 16, 0);
-    let c = mk(p, "COMBOBOX", "", dl | t, 24, 132, 260, 120, ID_KEYB);
-    combo_fill(c, &["On the local computer", "On the remote computer", "Only when using the full screen"], 2);
-    mk(p, "BUTTON", "Local devices and resources", grp, 8, 186, 364, 96, 0);
-    mk(p, "STATIC", "Choose the devices and resources that you want to use in your remote session.", 0, 24, 204, 340, 32, 0);
-    mk(p, "BUTTON", "Printers", chk | t, 24, 240, 80, 20, ID_PRINT);
-    mk(p, "BUTTON", "Clipboard", chk | t, 108, 240, 84, 20, ID_CLIP);
-    mk(p, "BUTTON", "Drives", chk | t, 196, 240, 66, 20, ID_DRIVES);
-    mk(p, "BUTTON", "Smart cards", chk | t, 266, 240, 100, 20, ID_SMART);
-    mk(p, "BUTTON", "WebAuthn (Windows Hello or security keys)", chk | t, 24, 260, 340, 20, ID_WEBAUTHN);
-    set_check(h, ID_WEBAUTHN, true);
-    set_check(h, ID_PRINT, true);
-    set_check(h, ID_CLIP, true);
-
-    // ---- Experience ----
-    let p = panels[3];
-    mk(p, "BUTTON", "Performance", grp, 8, 4, 364, 232, 0);
-    mk(p, "STATIC", "Choose your connection speed to optimize performance.", 0, 24, 22, 340, 18, 0);
-    let c = mk(p, "COMBOBOX", "", dl | t, 24, 44, 330, 160, ID_PERF);
-    combo_fill(c, &["Detect connection quality automatically", "Modem (56 kbps)", "Low-speed broadband (256 kbps - 2 Mbps)",
+    mk(p, "STATIC", "Full screen", 0x201, 0, 0, 10, 20, ID_SIZELBL); // centred
+    for (i, n) in DEPTHS.iter().enumerate() { mk(p, "BUTTON", n, t, 0, 0, 10, 30, ID_DEPTH0 + i as isize); }
+    // the chosen depth lives in a list that is never shown; the four buttons set it
+    combo_fill(mk(p, "COMBOBOX", "", 3, 0, 0, 10, 100, ID_COLOR), &DEPTHS, 3);
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_AUDIO), &["Play on this computer", "Play on remote computer", "Do not play"], 0);
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_KEYB), &["On the local computer", "On the remote computer", "Only when using the full screen"], 2);
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_PERF), &["Detect connection quality automatically", "Modem (56 kbps)", "Low-speed broadband (256 kbps - 2 Mbps)",
         "Satellite (2 Mbps - 16 Mbps with high latency)", "High-speed broadband (2 Mbps - 10 Mbps)",
         "WAN (10 Mbps or higher with high latency)", "LAN (10 Mbps or higher)"], 0);
-    let names = ["Desktop background", "Font smoothing", "Desktop composition", "Show window contents while dragging", "Menu and window animation", "Visual styles"];
-    for (i, n) in names.iter().enumerate() {
-        mk(p, "BUTTON", n, chk | t, 24, 76 + 24 * i as i32, 330, 20, ID_F0 + i as isize);
+    for (i, n) in ["Desktop background", "Font smoothing", "Desktop composition", "Show window contents while dragging", "Menu and window animation", "Visual styles"].iter().enumerate() {
+        mk(p, "BUTTON", n, chk, 0, 0, 10, 20, ID_F0 + i as isize);
     }
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 200, ID_AUTH), &["Connect and don't warn me", "Do not connect", "Warn me"], 2);
+    for (id, name, _) in SWITCHES { mk(p, "BUTTON", name, chk, 0, 0, 10, 40, id); }
     apply_preset(h, 0);
-    mk(p, "BUTTON", "Persistent bitmap caching", chk | t, 8, 250, 360, 20, ID_BMP);
-    mk(p, "BUTTON", "Reconnect if the connection is dropped", chk | t, 8, 276, 360, 20, ID_RECON);
-    set_check(h, ID_BMP, true);
-    set_check(h, ID_RECON, true);
+    for id in [ID_BAR, ID_WEBAUTHN, ID_PRINT, ID_CLIP, ID_BMP, ID_RECON] { set_check(h, id, true); }
+    combo_fill(mk(p, "COMBOBOX", "", dl, 0, 0, 10, 100, ID_THEMESEL), &["Light", "Dark"], DARK.with(|d| d.get()) as usize);
+    mk(p, "BUTTON", "Open last log", t, 0, 0, 10, 30, ID_LOGLAST);
+    mk(p, "BUTTON", "Open logs folder", t, 0, 0, 10, 30, ID_LOGDIR);
+    // the drawer's own bars
+    mk(d, "STATIC", "Edit Device", 0x200, 20, 16, 130, 32, ID_DTITLE);
+    SendMessageW(ctl(h, ID_DTITLE), WM_SETFONT, Some(WPARAM(ui_font(16, 600, "Segoe UI").0 as usize)), Some(LPARAM(1)));
+    mk(d, "STATIC", "", 0, 156, 16, 230, 34, ID_DSTAT);
+    mk(d, "BUTTON", "\u{E711}", t, 0, 0, 30, 30, ID_CLOSEX);
+    mk(d, "BUTTON", "Save & Connect", t, 0, 0, 10, 32, ID_SAVEGO);
+    mk(d, "BUTTON", "Cancel", t, 0, 0, 10, 32, ID_CANCELBTN);
+    mk(d, "BUTTON", "Save", t, 0, 0, 10, 32, ID_SAVEBTN);
+    // a slightly larger font on the form, and drop-down lists as high as the text boxes
+    let f13 = ui_font(13, 400, "Segoe UI");
+    let mut c = GetWindow(p, GW_CHILD).unwrap_or_default();
+    while !c.0.is_null() {
+        SendMessageW(c, WM_SETFONT, Some(WPARAM(f13.0 as usize)), Some(LPARAM(0)));
+        if class_is(c, "combobox") { SendMessageW(c, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(sc(26) as isize))); }
+        c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
+    }
 
-    // bottom row
     mk(h, "STATIC", "", 0, 166, 652, 224, 18, ID_STATUS);
-    mk(h, "BUTTON", "Connect", 1 | t, 554, 644, 86, 26, ID_CONNECT);
-    mk(h, "BUTTON", "Save", t, 460, 644, 86, 26, ID_SAVEBTN);
-    mk(h, "BUTTON", "Cancel", t, 366, 644, 86, 26, ID_CANCELBTN);
     mk(h, "STATIC", &format!("rusty-mstsc v{} - GitHub", env!("CARGO_PKG_VERSION")),
         0x0102, 396, 652, 164, 18, ID_LINK); // SS_NOTIFY: makes the label clickable; SS_RIGHT: ends at the right margin
     create_list_controls(h);
-    skin_children(h);
-    for p in &panels { skin_children(*p); }
+    for w in [h, p, d] { skin_children(w); }
     set_view(h, 2); // starts on the device list
+}
+
+// ---------- the drawer ----------
+unsafe extern "system" fn drawer_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let main = ST.with(|s| s.borrow().main);
+    match m {
+        WM_COMMAND => SendMessageW(main, m, Some(w), Some(l)),
+        WM_CLOSE => { edit_cancel(main); LRESULT(0) }
+        WM_CTLCOLORSTATIC => panel_proc(h, m, w, l),
+        WM_ERASEBKGND => {
+            let p = pal();
+            let dc = HDC(w.0 as *mut c_void);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            fill_col(dc, r, p.surface);
+            fill_col(dc, RECT { right: 1, ..r }, p.border);
+            fill_col(dc, RECT { top: sc(DRAWER_BAR) - 1, bottom: sc(DRAWER_BAR), ..r }, p.border);
+            fill_col(dc, RECT { top: r.bottom - sc(DRAWER_BAR), bottom: r.bottom - sc(DRAWER_BAR) + 1, ..r }, p.border);
+            LRESULT(1)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+// the dark layer over the main window; it keeps clicks away from the pages below
+unsafe extern "system" fn shade_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_ERASEBKGND => {
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            fill_col(HDC(w.0 as *mut c_void), r, COLORREF(0));
+            LRESULT(1)
+        }
+        // a click brings the box or the drawer to the front, when another program's window was in front
+        WM_MOUSEACTIVATE => {
+            let _ = SetForegroundWindow(top_box().map_or(drawer_win(), |b| b.win));
+            LRESULT(MA_NOACTIVATE as isize)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+// the drawer covers the right side of the main window's inside, and the shade the rest
+unsafe fn place_drawer(h: HWND) {
+    place_box();
+    if !drawer_open() || IsIconic(h).as_bool() { return; }
+    let (mut c, mut o) = (RECT::default(), POINT::default());
+    let _ = GetClientRect(h, &mut c);
+    let _ = ClientToScreen(h, &mut o);
+    let w = sc(DRAWER_W).min(c.right - sc(40));
+    let bar = sc(DRAWER_BAR);
+    let _ = SetWindowPos(shade_win(), None, o.x, o.y, c.right - w, c.bottom, SWP_NOACTIVATE | SWP_NOZORDER);
+    let _ = SetWindowPos(drawer_win(), None, o.x + c.right - w, o.y, w, c.bottom, SWP_NOACTIVATE | SWP_NOZORDER);
+    let _ = MoveWindow(host_win(), 1, bar, w - 1, c.bottom - 2 * bar, false);
+    let place = |id: isize, x: i32, y: i32, ww: i32, hh: i32| { let _ = MoveWindow(ctl(h, id), x, y, ww, hh, false); };
+    let y = c.bottom - bar + sc(16);
+    place(ID_CLOSEX, w - sc(50), sc(17), sc(30), sc(30));
+    place(ID_DSTAT, sc(156), sc(16), w - sc(156 + 58), sc(34));
+    place(ID_SAVEGO, sc(20), y, sc(140), sc(32));
+    place(ID_CANCELBTN, w - sc(20 + 66 + 8 + 72), y, sc(72), sc(32));
+    place(ID_SAVEBTN, w - sc(20 + 66), y, sc(66), sc(32));
+}
+unsafe fn show_drawer(h: HWND, focus: isize) {
+    let (host, d) = (host_win(), drawer_win());
+    let _ = ShowWindow(host, SW_HIDE);
+    let _ = SetParent(host, Some(d));
+    set_text(h, ID_DTITLE, if FORM_PAGE.with(|f| f.get()) == PAGE_EDIT { "Edit Device" } else { "Add Device" });
+    set_text(h, ID_DSTAT, "");
+    FORM_SCROLL.with(|s| s.set(0));
+    place_drawer(h);
+    layout_form(h);
+    let _ = ShowWindow(host, SW_SHOW);
+    let _ = ShowWindow(shade_win(), SW_SHOWNOACTIVATE);
+    let _ = ShowWindow(d, SW_SHOW);
+    let _ = SetWindowPos(d, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    repaint_tree(d);
+    let _ = SetFocus(Some(ctl(h, focus)));
+}
+unsafe fn hide_drawer(h: HWND) {
+    // the main window first, so that Windows does not hand the focus to another program
+    if GetForegroundWindow() == drawer_win() { let _ = SetForegroundWindow(h); }
+    let _ = ShowWindow(drawer_win(), SW_HIDE);
+    let _ = ShowWindow(shade_win(), SW_HIDE);
+    let _ = ShowWindow(host_win(), SW_HIDE);
+    let _ = SetParent(host_win(), Some(h));
+}
+// ---------- what the form holds ----------
+// everything on the form as a device, so that it can be put back with apply_device
+unsafe fn form_device(h: HWND) -> Device {
+    quick_cred(h);
+    Device {
+        name: text(h, ID_SERVER), user: form_cred(h).map(|c| c.user).unwrap_or_default(), friendly: text(h, ID_FRIENDLY), ui: ui_string(h),
+        cred: FORM_CRED.with(|c| c.get()), gwid: FORM_GW.with(|c| c.get()),
+        cri: inline_cred_string(h), gwi: inline_gw_string(h), ..Default::default()
+    }
+}
+// Quick Connect has no credential list: a typed user name or password is used, otherwise Windows asks
+unsafe fn quick_cred(h: HWND) {
+    if FORM_PAGE.with(|f| f.get()) != PAGE_QUICK || LENT.with(|l| l.get()) { return; }
+    let typed = !text(h, ID_UPWD_USER).trim().is_empty() || !text(h, ID_UPWD_PASS).is_empty();
+    FORM_CRED.with(|c| c.set(if typed { CRED_INLINE } else { 0 }));
+}
+// a saved credential chosen from outside (/v: or a .rdp file) is filled into the two Quick Connect fields
+unsafe fn quick_show_cred(h: HWND) {
+    if matches!(FORM_CRED.with(|c| c.get()), 0 | CRED_INLINE) { return; }
+    if let Some(c) = form_cred(h) { set_text(h, ID_UPWD_USER, &c.user); set_text(h, ID_UPWD_PASS, &c.pass); }
+    FORM_CRED.with(|c| c.set(CRED_INLINE));
+}
+// connects saved devices with the form, then puts back what was on it
+unsafe fn lend_form(h: HWND, work: impl FnOnce()) {
+    if LENT.with(|l| l.get()) { return work(); }
+    let keep = form_device(h);
+    LENT.with(|l| l.set(true));
+    work();
+    apply_device(h, &keep);
+    LENT.with(|l| l.set(false));
+    layout_form(h);
+}
+unsafe fn update_summary(h: HWND) {
+    let i = slider(h) as usize;
+    let size = if i >= 8 { "Full screen".to_string() } else { format!("{}\u{d7}{}", RES[i].0, RES[i].1) };
+    set_text(h, ID_SIZELBL, &size);
+    let perf = ctl(h, ID_PERF);
+    let mut b = [0u16; 128];
+    let k = SendMessageW(perf, CB_GETCURSEL, None, None).0.max(0) as usize;
+    let n = SendMessageW(perf, CB_GETLBTEXT, Some(WPARAM(k)), Some(LPARAM(b.as_mut_ptr() as isize))).0.clamp(0, 127) as usize;
+    let speed = String::from_utf16_lossy(&b[..n]);
+    set_text(h, ID_SUMMARY, &format!("{size} \u{b7} {} \u{b7} {}", DEPTHS[csel(h, ID_COLOR).clamp(0, 3) as usize], speed.split(" (").next().unwrap_or("")));
+    for i in 0..4 { let _ = InvalidateRect(Some(ctl(h, ID_DEPTH0 + i)), None, false); }
 }
 
 // repaints a window and every window inside it (a panel shown again, or a moved control, must be drawn again)
@@ -988,22 +1469,8 @@ unsafe fn repaint_tree(w: HWND) {
     let _ = RedrawWindow(Some(w), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
-unsafe fn show_page(h: HWND, n: usize) {
-    let panels = ST.with(|s| s.borrow().panels.clone());
-    for (i, p) in panels.iter().enumerate() {
-        let _ = ShowWindow(*p, if i == n { SW_SHOW } else { SW_HIDE });
-        if i == n { repaint_tree(*p); }
-    }
-    let _ = h;
-}
-
 unsafe fn apply_preset(h: HWND, i: usize) {
     for (k, v) in PRESETS[i.min(6)].iter().enumerate() { set_check(h, ID_F0 + k as isize, *v); }
-}
-unsafe fn update_size_lbl(h: HWND) {
-    let i = slider(h) as usize;
-    let s = if i >= 8 { "Full Screen".to_string() } else { format!("{} by {} pixels", RES[i].0, RES[i].1) };
-    set_text(h, ID_SIZELBL, &s);
 }
 
 unsafe fn apply_hist(h: HWND, e: &Hist) {
@@ -1019,7 +1486,6 @@ const UI_COMBOS: [isize; 5] = [ID_COLOR, ID_AUDIO, ID_KEYB, ID_PERF, ID_AUTH];
 
 unsafe fn set_slider(h: HWND, i: i32) {
     SendMessageW(ctl(h, ID_SLIDER), 0x405, Some(WPARAM(1)), Some(LPARAM(i as isize)));
-    update_size_lbl(h);
 }
 unsafe fn ui_apply(h: HWND, v: &str) {
     let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
@@ -1033,6 +1499,7 @@ unsafe fn ui_apply(h: HWND, v: &str) {
     set_slider(h, n[0].clamp(0, 8));
     for (i, id) in UI_CHECKS.iter().enumerate() { set_check(h, *id, n[2 + i] != 0); }
     for (i, id) in UI_COMBOS.iter().enumerate() { set_csel(h, *id, n[2 + UI_CHECKS.len() + i].max(0)); }
+    update_summary(h);
 }
 // the display, resource and experience settings as one line (also the per-device format)
 unsafe fn ui_string(h: HWND) -> String {
@@ -1054,12 +1521,15 @@ unsafe fn note_size(h: HWND) -> bool {
 // remember current settings (unless from .rdp//f) and write config
 unsafe fn persist(h: HWND) {
     note_size(h);
-    // the form holds one device's settings while it is edited or added; those are not the last-used ones
-    if !ST.with(|s| s.borrow().no_persist) && FORM_PAGE.with(|f| f.get()) == PAGE_QUICK {
+    // the form belongs to Quick Connect or to the Settings page; while it holds one device's settings, those are not kept
+    if !ST.with(|s| s.borrow().no_persist) && !LENT.with(|l| l.get()) {
         // admin mode is not a last-used setting: it must be chosen for each connection, or saved with a device
         let v = ui_string(h);
-        let v = v.rsplit_once(',').map(|(rest, _)| format!("{rest},0")).unwrap_or(v);
-        ST.with(|s| s.borrow_mut().ui = v);
+        match FORM_PAGE.with(|f| f.get()) {
+            PAGE_QUICK => { let v = v.rsplit_once(',').map(|(rest, _)| format!("{rest},0")).unwrap_or(v); ST.with(|s| s.borrow_mut().ui = v); }
+            PAGE_SET => ST.with(|s| s.borrow_mut().defui = v),
+            _ => {}
+        }
     }
     cfg_save();
 }
@@ -1158,7 +1628,8 @@ unsafe fn rdp_load_path(h: HWND, p: String) -> bool {
         set_check(h, ID_GWBYPASS, gum == 2);
     }
     update_cred_btns(h);
-    set_status(h, "Loaded");
+    quick_show_cred(h);
+    set_status(h, "");
     true
 }
 // "host:port", "[v6]:port", bare v6 or host
@@ -1400,7 +1871,7 @@ fn download_update(hwnd: isize, exe: String, sha: String) {
 
 // swap running exe (rename is allowed while running), start new one, quit
 unsafe fn apply_update(h: HWND) {
-    if !confirm_exit(h) { set_status(h, "Update postponed"); return; }
+    if !confirm_exit(h, true) { set_status(h, "Update postponed"); return; }
     persist(h);
     let tmp = update_path();
     let Ok(cur) = std::env::current_exe() else { set_error(h, "Update failed"); return };
@@ -1432,9 +1903,8 @@ unsafe fn on_update_avail(h: HWND) {
         set_status(h, &format!("v{ver} was installed but this copy still reports v{}. Check the release .exe.", env!("CARGO_PKG_VERSION")));
         return;
     }
-    let msg = format!("rusty-mstsc {} is available (current {}).\n\nDownload and install now? The app will restart.", ver, env!("CARGO_PKG_VERSION"));
-    let r = msg_box(Some(h), &HSTRING::from(msg), w!("rusty-mstsc update"), MB_YESNO | MB_ICONINFORMATION);
-    if r == IDYES {
+    if ask(h, "\u{E896}", format!("Update to version {ver}?"), &format!("Version {ver} is available. You have {}.", env!("CARGO_PKG_VERSION")),
+        "The app downloads it and then restarts.", "Not now", "Download and install") {
         ST.with(|s| s.borrow_mut().tried = ver.clone());
         cfg_save();
         set_status(h, "Downloading update...");
@@ -1462,6 +1932,7 @@ unsafe extern "system" fn sess_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             resize_session(h);
             LRESULT(0)
         }
+        WM_TIMER if w.0 == TIMER_REVEAL => { reveal(h); LRESULT(0) }
         WM_TIMER if w.0 == TIMER_CONNECT => {
             let _ = KillTimer(Some(h), TIMER_CONNECT);
             let Some((id, rdp, server, via_gw)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.win == h)
@@ -1618,14 +2089,13 @@ unsafe fn remember(h: HWND, server: &str, user: &str, gw: &str, save_dev: bool) 
 }
 
 // quick test: does the name resolve, and does the port accept a TCP connection within 3 s?
-fn reach_check(host: &str, port: u16, gateway: bool) -> std::result::Result<(), String> {
+fn reach_check(host: &str, port: u16) -> std::result::Result<(), String> {
     use std::net::ToSocketAddrs;
-    let (what, name_err) = if gateway { ("gateway", "Gateway name not found") } else { ("host", "Host name not found") };
     let addrs: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(a) => a.collect(),
-        Err(_) => return Err(format!("{name_err}: {host}")),
+        Err(_) => return Err(format!("Host name not found: {host}")),
     };
-    if addrs.is_empty() { return Err(format!("{name_err}: {host}")); }
+    if addrs.is_empty() { return Err(format!("Host name not found: {host}")); }
     let mut last = String::new();
     for a in &addrs {
         match std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(3)) {
@@ -1633,120 +2103,263 @@ fn reach_check(host: &str, port: u16, gateway: bool) -> std::result::Result<(), 
             Err(e) => last = e.to_string(),
         }
     }
-    Err(format!("Cannot reach {what} {host}:{port} ({last})"))
+    Err(format!("Cannot reach host {host}:{port} ({last})"))
 }
 
 thread_local! {
-    static CHOICE: std::cell::Cell<usize> = std::cell::Cell::new(0);
-    static CHOICE_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static BOXES: RefCell<Vec<OpenBox>> = const { RefCell::new(vec![]) }; // the open boxes, the newest last
     static DIALOGS: std::cell::Cell<u32> = std::cell::Cell::new(0); // open modal dialogs; failure box waits while > 0
-    static FAILS: RefCell<Vec<(String, String, String)>> = RefCell::new(vec![]); // (server, user, message) waiting for the box
+    static FAILS: RefCell<Vec<Fail>> = RefCell::new(vec![]); // waiting for the box
     static NET_IP: RefCell<Option<String>> = RefCell::new(None); // last outside-facing address, for change detection
 }
 
-// system message box; counts as an open dialog, so the failure box waits for it
-unsafe fn msg_box(owner: Option<HWND>, text: &HSTRING, caption: PCWSTR, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    DIALOGS.with(|c| c.set(c.get() + 1));
-    let r = MessageBoxW(owner, text, caption, style);
-    DIALOGS.with(|c| c.set(c.get() - 1));
-    r
-}
+// ---------- boxes: the window they belong to goes dark, and a rounded box opens in its middle ----------
+#[derive(Clone, Copy)]
+struct OpenBox { win: HWND, shade: HWND, owner: HWND, done: bool, pressed: isize }
 
-// window procedure of the failure box: a button or the X closes it and records the choice
-unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match m {
-        WM_COMMAND => {
-            let b = (w.0 & 0xffff) as isize;
-            if b == 2 { finish_choice(d); } // Esc: the same as closing the box
-            if (10..20).contains(&b) {
-                CHOICE.with(|c| c.set((b - 10) as usize));
-                finish_choice(d);
-            }
-            LRESULT(0)
-        }
-        WM_CLOSE => { finish_choice(d); LRESULT(0) }
-        _ => DefWindowProcW(d, m, w, l),
+fn top_box() -> Option<OpenBox> { BOXES.with(|b| b.borrow().last().copied()) }
+unsafe fn is_box(w: HWND) -> bool { class_is(w, "RmChoice") || class_is(w, "RmForm") }
+// closes a box; `pressed` is what run_box returns
+fn end_box(d: HWND, pressed: isize) {
+    BOXES.with(|b| if let Some(x) = b.borrow_mut().iter_mut().find(|x| x.win == d) { x.done = true; x.pressed = pressed; });
+}
+// a rounded outline; Windows owns the region from here on
+unsafe fn size_box(d: HWND, w: i32, h: i32) {
+    let _ = SetWindowPos(d, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowRgn(d, Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(24), sc(24))), true);
+}
+// the background of a box
+unsafe fn paint_box(d: HWND, dc: HDC) {
+    let p = pal();
+    let mut r = RECT::default();
+    let _ = GetClientRect(d, &mut r);
+    fill_col(dc, r, p.surface);
+    round_box(dc, r, Some(p.surface), Some(p.border), sc(24));
+}
+// puts the newest box in the middle of its window, and the dark layer over that whole window, title bar included
+unsafe fn place_box() {
+    let Some(b) = top_box() else { return };
+    if IsIconic(b.owner).as_bool() { return; }
+    let mut m = RECT::default();
+    // without the invisible border that Windows adds around a window
+    if DwmGetWindowAttribute(b.owner, DWMWA_EXTENDED_FRAME_BOUNDS, &mut m as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32).is_err() {
+        let _ = GetWindowRect(b.owner, &mut m);
     }
-}
-unsafe fn finish_choice(d: HWND) {
-    CHOICE_DONE.with(|c| c.set(true));
-    let _ = DestroyWindow(d);
-}
-
-// modal box: a message and up to three buttons; returns the index of the button pressed (the last one if closed)
-unsafe fn choice_dialog(main: HWND, title: &str, body: &str, buttons: &[&str]) -> usize {
-    let hi = GetModuleHandleW(None).unwrap();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(choice_proc), hInstance: hi.into(), lpszClassName: w!("RmChoice"),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default()
-    };
-    RegisterClassW(&wc); // 2nd call fails harmlessly
-    let t = WS_TABSTOP.0;
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    // the screen the main window is on, without the taskbar
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST), &mut mi);
-    let work = mi.rcWork;
-    // the height the text really needs, wrapped lines included; a very long list leaves room for the buttons
-    let dc = GetDC(Some(main));
-    let old = SelectObject(dc, HGDIOBJ(ST.with(|s| s.borrow().font).0));
-    let mut tr = RECT { left: 0, top: 0, right: sc(412), bottom: 0 };
-    let mut bw: Vec<u16> = body.encode_utf16().collect();
-    DrawTextW(dc, &mut bw, &mut tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-    SelectObject(dc, old);
-    ReleaseDC(Some(main), dc);
-    let th = (tr.bottom + sc(4)).min((work.bottom - work.top - sc(140)).max(sc(60)));
-    let by = sc(14) + th + sc(14); // button row, under the text
-    let mut rc = RECT { left: 0, top: 0, right: sc(440), bottom: by + sc(26 + 14) };
-    let _ = AdjustWindowRect(&mut rc, style, false);
-    let mut mr = RECT::default();
-    let _ = GetWindowRect(main, &mut mr);
-    let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmChoice"), &HSTRING::from(title), style,
-        (mr.left + sc(30)).min(work.right - (rc.right - rc.left)).max(work.left),
-        (mr.top + sc(40)).min(work.bottom - (rc.bottom - rc.top)).max(work.top),
-        rc.right - rc.left, rc.bottom - rc.top,
-        Some(main), None, Some(hi.into()), None).unwrap();
-    set_dark_titlebar(d);
-    // 0x80: "&" is shown as it is; 0x2000: a long name without spaces wraps, as in the measurement above
-    let label = mk(d, "STATIC", body, 0x2080, 14, 14, 412, 20, 9);
-    let _ = MoveWindow(label, sc(14), sc(14), sc(412), th, true);
-    let n = buttons.len() as i32;
-    for (i, b) in buttons.iter().enumerate() {
-        let x = 440 - 14 - (n - i as i32) * 120 + 10;
-        let c = mk(d, "BUTTON", *b, if i == 0 { 1 | t } else { t }, x, 0, 110, 26, 10 + i as isize);
-        let _ = MoveWindow(c, sc(x), by, sc(110), sc(26), true);
-    }
-    CHOICE.with(|c| c.set(buttons.len() - 1)); // closing the box counts as the last button
-    CHOICE_DONE.with(|c| c.set(false));
+    let _ = GetMonitorInfoW(MonitorFromWindow(b.owner, MONITOR_DEFAULTTONEAREST), &mut mi);
+    let (work, mut r) = (mi.rcWork, RECT::default());
+    let _ = GetWindowRect(b.win, &mut r);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    // Windows 11 rounds the corners of a normal window: the dark layer follows. Windows 10 ignores this
+    let round = !IsZoomed(b.owner).as_bool() && GetWindowLongW(b.owner, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+    let v: i32 = if round { 2 } else { 1 };
+    let _ = DwmSetWindowAttribute(b.shade, DWMWINDOWATTRIBUTE(33), &v as *const i32 as *const c_void, 4);
+    let _ = SetWindowPos(b.win, Some(HWND_TOP), ((m.left + m.right - w) / 2).min(work.right - w).max(work.left),
+        ((m.top + m.bottom - h) / 2).min(work.bottom - h).max(work.top), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // directly below the box, so above an open drawer
+    let _ = SetWindowPos(b.shade, Some(b.win), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+// shows a box and waits until end_box; then the box is gone. `get` reads its values before that.
+// Another box can open meanwhile (an update was found, a session window is closed): then this one waits below it
+unsafe fn run_box<T>(owner: HWND, d: HWND, focus: isize, get: impl FnOnce(isize) -> T) -> Option<T> {
+    let hi = GetModuleHandleW(None).unwrap();
+    let main = ST.with(|s| s.borrow().main);
+    // a box of a minimised window would stay invisible
+    if IsIconic(owner).as_bool() { let _ = ShowWindow(owner, SW_RESTORE); }
+    let shade = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("RmShade"), w!(""), WS_POPUP,
+        0, 0, 10, 10, Some(owner), None, Some(hi.into()), None).unwrap();
+    let _ = SetLayeredWindowAttributes(shade, COLORREF(0), 128, LWA_ALPHA);
+    let below = top_box();
+    BOXES.with(|b| b.borrow_mut().push(OpenBox { win: d, shade, owner, done: false, pressed: 0 }));
     DIALOGS.with(|c| c.set(c.get() + 1));
-    let _ = EnableWindow(main, false);
-    let _ = ShowWindow(d, SW_SHOW);
-    let _ = SetFocus(Some(dget(d, 10)));
+    for w in [Some(main), Some(drawer_win()), Some(owner), below.map(|b| b.win)].into_iter().flatten() { let _ = EnableWindow(w, false); }
+    place_box();
+    if drawer_open() && owner == main { let _ = ShowWindow(shade_win(), SW_HIDE); } // one dark layer is enough
+    let _ = SetForegroundWindow(d);
+    let _ = SetFocus(Some(dget(d, focus)));
     let mut msg = MSG::default();
-    while !CHOICE_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
+    let state = || BOXES.with(|b| b.borrow().iter().find(|x| x.win == d).copied());
+    // the box also disappears when its window does: a session that ends while its question is open
+    while IsWindow(Some(d)).as_bool() && state().is_some_and(|b| !b.done) {
+        if !GetMessageW(&mut msg, None, 0, 0).as_bool() { PostQuitMessage(0); break; } // the app is closing: the main loop must see it too
+        if select_all_key(&msg) { continue; }
         if !IsDialogMessageW(d, &msg).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    let _ = EnableWindow(main, true);
-    let _ = SetForegroundWindow(main);
+    let end = state().filter(|b| b.done && IsWindow(Some(d)).as_bool());
+    let out = end.map(|b| get(b.pressed));
+    BOXES.with(|b| b.borrow_mut().retain(|x| x.win != d));
     DIALOGS.with(|c| c.set(c.get() - 1));
-    CHOICE.with(|c| c.get())
+    // the window below first, so that Windows does not hand the focus to another program
+    let busy = |w: HWND| BOXES.with(|b| b.borrow().iter().any(|x| x.owner == w));
+    if owner != main && !busy(owner) { let _ = EnableWindow(owner, true); }
+    let next = match top_box() {
+        Some(b) => { let _ = EnableWindow(b.win, true); b.win }
+        None => {
+            let _ = EnableWindow(main, true);
+            let _ = EnableWindow(drawer_win(), true);
+            if drawer_open() { place_drawer(main); let _ = ShowWindow(shade_win(), SW_SHOWNOACTIVATE); }
+            if owner != main && IsWindow(Some(owner)).as_bool() { owner } else if drawer_open() { drawer_win() } else { main }
+        }
+    };
+    let _ = SetForegroundWindow(next);
+    let _ = DestroyWindow(d);
+    let _ = DestroyWindow(shade);
+    out
 }
 
-// one line of advice for a failure message
-fn fail_hint(msg: &str) -> &'static str {
-    if msg.starts_with("Gateway name not found") { "Check the gateway name, and that VPN or DNS works." }
-    else if msg.starts_with("Cannot reach gateway") || msg.contains("gateway address unreachable") { "Check the gateway name, and that port 443 is open." }
-    else if msg.contains("gateway") { "Gateway error: check its name, your sign-in and access token." }
-    else if msg.starts_with("Host name not found") { "Check the name, and that VPN or DNS works." }
-    else if msg.contains("refused") { "Remote Desktop may be off, or the port wrong." }
-    else if msg.starts_with("Cannot reach") { "The computer may be off, or a firewall blocks it." }
-    else if msg.starts_with("No response") { "Port open, but no session: check NLA or certificate." }
-    else if msg.starts_with("Disconnected") || msg.starts_with("Fatal") { "Connection lost: check the network, then Retry." }
-    else { "Check the connection settings, then Retry." }
+// ---------- messages and questions ----------
+#[derive(Clone, Copy, PartialEq)]
+enum Say { Title, Text, Hint, Gap }
+const CHOICE_W: i32 = 460;
+const CHOICE_ICON: isize = 1;
+const CHOICE_TEXT: isize = 100; // + 1000 for a hint (grey)
+const CHOICE_BTN: isize = 10;
+const CHOICE_MAIN: isize = 19; // the red button, always the last one
+
+unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_COMMAND => {
+            let b = (w.0 & 0xffff) as isize;
+            if b == 2 { end_box(d, -1); } // Esc: the same as closing the box
+            if (CHOICE_BTN..=CHOICE_MAIN).contains(&b) {
+                // the log opens next to the box, which stays
+                if window_text(dget(d, b)) == OPEN_LOG { open_last_log(); return LRESULT(0); }
+                end_box(d, b);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => { end_box(d, -1); LRESULT(0) }
+        WM_CTLCOLORSTATIC => {
+            let (p, dc) = (pal(), HDC(w.0 as *mut c_void));
+            let id = GetDlgCtrlID(HWND(l.0 as *mut c_void)) as isize;
+            SetTextColor(dc, if id == CHOICE_ICON { p.accent } else if id >= 1000 { p.muted } else { p.text });
+            SetBkColor(dc, p.surface);
+            SetDCBrushColor(dc, p.surface);
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        }
+        WM_ERASEBKGND => { paint_box(d, HDC(w.0 as *mut c_void)); LRESULT(1) }
+        _ => DefWindowProcW(d, m, w, l),
+    }
+}
+
+// shows the box and waits. Returns the index of the button pressed; `closed` is returned for Esc.
+// The last button is the red one and has the focus
+unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons: &[&str], closed: usize) -> usize {
+    let hi = GetModuleHandleW(None).unwrap();
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(choice_proc), hInstance: hi.into(), lpszClassName: w!("RmChoice"),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() }); // 2nd call fails harmlessly
+    let title = says.first().map(|s| s.1.clone()).unwrap_or_default();
+    let d = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmChoice"), &HSTRING::from(title), WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, sc(CHOICE_W), 10, Some(owner), None, Some(hi.into()), None).unwrap();
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi);
+    let room = mi.rcWork.bottom - mi.rcWork.top - sc(90); // for the text; the buttons always stay on the screen
+    let font = |c: HWND, f: HFONT| { SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(0))); };
+    let pad = sc(22);
+    let dc = GetDC(Some(d));
+    let mut y = pad;
+    for (i, (kind, t)) in says.iter().enumerate() {
+        if *kind == Say::Gap { y += sc(12); continue; }
+        let f = match kind { Say::Title => ui_font(16, 600, "Segoe UI"), Say::Text => ui_font(14, 400, "Segoe UI"), _ => ui_font(13, 400, "Segoe UI") };
+        let x = if i == 0 { pad + sc(28) } else { pad };
+        // the height the text really needs, wrapped lines included
+        let old = SelectObject(dc, HGDIOBJ(f.0));
+        let mut tr = RECT { right: sc(CHOICE_W) - pad - x, ..Default::default() };
+        let mut tw: Vec<u16> = t.encode_utf16().collect();
+        DrawTextW(dc, &mut tw, &mut tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+        SelectObject(dc, old);
+        if i > 0 && y + tr.bottom > room { break; } // a very long list: the rest is in the log
+        // 0x80: "&" is shown as it is; 0x2000: a long name without spaces wraps, as in the measurement above
+        let c = mk(d, "STATIC", t, 0x2080, 0, 0, 10, 10, CHOICE_TEXT + i as isize + if *kind == Say::Hint { 1000 } else { 0 });
+        font(c, f);
+        let _ = MoveWindow(c, x, y, sc(CHOICE_W) - pad - x, tr.bottom, false);
+        if i == 0 {
+            let c = mk(d, "STATIC", icon, 0x80, 0, 0, 10, 10, CHOICE_ICON);
+            font(c, ui_font(18, 400, "Segoe MDL2 Assets"));
+            let _ = MoveWindow(c, pad, y + sc(2), sc(24), sc(22), false);
+        }
+        y += tr.bottom + sc(if i == 0 { 10 } else { 6 });
+    }
+    // the buttons, from the right; the Tab key goes from left to right
+    y += sc(14);
+    let old = SelectObject(dc, HGDIOBJ(ui_font(13, 600, "Segoe UI").0));
+    let bw: Vec<i32> = buttons.iter().map(|b| text_sz(dc, b).cx + sc(if *b == OPEN_LOG { 48 } else { 28 })).collect();
+    SelectObject(dc, old);
+    ReleaseDC(Some(d), dc);
+    let mut x = sc(CHOICE_W) - pad - bw.iter().sum::<i32>() - sc(8) * (buttons.len() as i32 - 1);
+    let last = buttons.len() - 1;
+    for (i, b) in buttons.iter().enumerate() {
+        let id = if i == last { CHOICE_MAIN } else { CHOICE_BTN + i as isize };
+        let c = mk(d, "BUTTON", b, WS_TABSTOP.0 | (i == last) as u32, 0, 0, 10, 10, id);
+        let _ = MoveWindow(c, x, y, bw[i], sc(32), false);
+        x += bw[i] + sc(8);
+    }
+    skin_children(d);
+    size_box(d, sc(CHOICE_W), y + sc(32) + sc(20));
+    match run_box(owner, d, CHOICE_MAIN, |b| b).unwrap_or(-1) { -1 => closed, CHOICE_MAIN => last, b => (b - CHOICE_BTN) as usize }
+}
+// a yes or no question: a title, what will happen, and the red button that does it
+unsafe fn ask(owner: HWND, icon: &str, title: String, text: &str, hint: &str, no: &str, yes: &str) -> bool {
+    let mut says = vec![(Say::Title, title)];
+    for (k, t) in [(Say::Text, text), (Say::Hint, hint)] { if !t.is_empty() { says.push((k, t.to_string())); } }
+    choice_dialog(owner, icon, &says, &[no, yes], 0) == 1
+}
+
+const OPEN_LOG: &str = "Open log";
+unsafe fn open_last_log() {
+    // file names carry the date, so the last one in order is the newest
+    let last = std::fs::read_dir(log_dir()).ok().and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "log")).max());
+    if let Some(f) = last { let _ = std::process::Command::new(sys_exe("notepad.exe")).arg(f).spawn(); }
+}
+
+// a connection that did not work. `live`: it had signed in before
+struct Fail { server: String, user: String, gw: String, live: bool, msg: String }
+
+// a failure in plain words: what happened, and what to check
+fn fail_text(f: &Fail) -> (String, &'static str) {
+    const NAME: &str = "Check the name, and that your VPN or private access is connected.";
+    const OFF: &str = "The computer may be off, or a firewall blocks it.";
+    const GW: &str = "Check the gateway's name, your sign-in and the access token.";
+    const LOG: &str = "Try again. If it keeps happening, open the log for details.";
+    const LOST: &str = "Check the network, then try again.";
+    let (host, port) = split_port(&f.server);
+    let msg = f.msg.as_str();
+    if msg.starts_with("Host name not found") { return (format!("Computer \"{host}\" was not found."), NAME); }
+    if msg.starts_with("Cannot reach host") {
+        let port = port.unwrap_or(3389);
+        // the number is the same in every Windows language
+        if msg.contains("os error 10061") { return (format!("Computer \"{host}\" refused the connection on port {port}."), "Remote Desktop may be turned off, or the port is wrong."); }
+        return (format!("Computer \"{host}\" did not answer on port {port}."), OFF);
+    }
+    if msg.starts_with("No response") {
+        return (format!("Computer \"{host}\" did not start a session within {} seconds.", CONNECT_TIMEOUT_MS / 1000), "Its port is open. Check Network Level Authentication and its certificate.");
+    }
+    if let Some(n) = msg.strip_prefix("Fatal error: ") { return (format!("The Remote Desktop control stopped with error {n}."), LOG); }
+    let Some(why) = msg.strip_prefix("Disconnected: ") else { return (sentence(msg), LOG) };
+    // the code is the number at the end, in brackets
+    let code: i32 = why.rsplit('(').next().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+    match code {
+        260 => (format!("Computer \"{host}\" was not found."), NAME),
+        264 | 516 | 1796 if !f.live => (format!("Computer \"{host}\" did not answer (code {code})."), OFF),
+        2055 | 2567 => (format!("The user name or password was not accepted (code {code})."), "Check the user name, domain and password."),
+        50331649 | 50331669 => (format!("The gateway did not accept the sign-in (code {code})."), GW),
+        50331660 => (format!("Gateway \"{}\" was not found or did not answer.", f.gw), NAME),
+        // about the account: trying again does not help, and can lock it for longer
+        2823 | 3079 | 3335 | 3591 | 3847 | 4103 | 4359 | 4615 | 4871 | 50331681 => (sentence(why), "Ask the administrator of this account."),
+        c if c >= 50331648 => (sentence(why), GW),
+        _ if why.starts_with("code ") => (format!("The connection ended with {why}."), LOG),
+        _ => (sentence(why), if f.live { LOST } else { LOG }),
+    }
+}
+// starts with a capital letter and ends with a full stop
+fn sentence(s: &str) -> String {
+    let s = s.trim();
+    let mut c = s.chars();
+    let t = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    if t.ends_with(['.', '!', '?']) { t } else { t + "." }
 }
 
 // two devices can share a computer name with different users: a device is identified by both
@@ -1756,50 +2369,50 @@ fn same_device(d: &Device, server: &str, user: &str) -> bool {
 
 // one box for all failures that arrive together; each line names the computer and user
 unsafe fn show_failures(h: HWND) {
-    let fails: Vec<(String, String, String)> = FAILS.with(|f| std::mem::take(&mut *f.borrow_mut()));
+    let fails: Vec<Fail> = FAILS.with(|f| std::mem::take(&mut *f.borrow_mut()));
     if fails.is_empty() { return; }
     show_main(h);
-    let body = fails.iter().map(|(server, user, msg)| {
-        let who = if user.is_empty() { server.clone() } else { format!("{server} ({user})") };
-        format!("{who}\r\n{msg}\r\n{}", fail_hint(msg))
-    }).collect::<Vec<_>>().join("\r\n\r\n");
-    let title = if fails.len() == 1 { "Connection failed" } else { "Connections failed" };
-    match choice_dialog(h, title, &body, &["Retry", "Edit connection", "Close"]) {
-        0 => {
-            for (server, user, _) in &fails { retry_device(h, server, user); }
+    let mut says = vec![];
+    if let [f] = &fails[..] {
+        let (what, hint) = fail_text(f);
+        says.push((Say::Title, if f.live { format!("Connection to {} was lost", f.server) } else { format!("Can't connect to {}", f.server) }));
+        says.push((Say::Text, what));
+        says.push((Say::Hint, hint.into()));
+    } else {
+        says.push((Say::Title, format!("{} connections failed", fails.len())));
+        for (i, f) in fails.iter().enumerate() {
+            let (what, hint) = fail_text(f);
+            if i > 0 { says.push((Say::Gap, String::new())); }
+            says.push((Say::Text, if f.user.is_empty() { f.server.clone() } else { format!("{} ({})", f.server, f.user) }));
+            says.push((Say::Hint, format!("{what} {hint}")));
         }
-        1 if fails.len() == 1 => edit_device(h, &fails[0].0, &fails[0].1),
-        1 => set_view(h, 2), // several failed: show the device list
-        _ => {}
+    }
+    if choice_dialog(h, "\u{E783}", &says, &[OPEN_LOG, "Try again", "Close"], 2) == 1 {
+        for f in &fails { retry_device(h, &f.server, &f.user); }
     }
 }
 
 // connect again to a saved device with its saved settings; a typed-in connection uses the form as it is
 unsafe fn retry_device(h: HWND, server: &str, user: &str) {
     let dev = ST.with(|s| s.borrow().devices.iter().find(|d| same_device(d, server, user)).cloned());
-    if let Some(d) = dev {
-        EDIT_IDX.with(|e| e.set(None));
-        set_check(h, ID_SAVECONN, false);
-        apply_device(h, &d);
-    }
-    connect(h);
-}
-
-// open the failed device for editing; a typed-in connection goes to the form
-unsafe fn edit_device(h: HWND, server: &str, user: &str) {
-    let idx = ST.with(|s| s.borrow().devices.iter().position(|d| same_device(d, server, user)));
-    match idx {
-        Some(i) => edit_index(h, i),
+    match dev {
+        Some(d) => connect_device(h, &d),
+        // from Quick Connect: what was typed is still there, unless it was changed meanwhile
+        None if FORM_PAGE.with(|f| f.get()) == PAGE_QUICK && text(h, ID_SERVER).trim().eq_ignore_ascii_case(server) => connect(h),
         None => set_view(h, 0),
     }
+}
+// connects a saved device; what is on Quick Connect stays as it is
+unsafe fn connect_device(h: HWND, d: &Device) {
+    lend_form(h, || { apply_device(h, d); connect(h); });
 }
 
 // a connection that did not work: close it and queue the message; failures that arrive together share one box
 unsafe fn connect_failed(h: HWND, id: u32, msg: String) {
-    let Some((server, user)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == id).map(|x| (x.server.clone(), x.user.clone()))) else { return };
+    let Some((server, user, gw, live)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == id).map(|x| (x.server.clone(), x.user.clone(), x.gw.clone(), x.live))) else { return };
     disconnect(h, id);
     log_line(&format!("#{id} failed: {server} as '{user}': {msg}"));
-    FAILS.with(|f| f.borrow_mut().push((server, user, msg)));
+    FAILS.with(|f| f.borrow_mut().push(Fail { server, user, gw, live, msg }));
     SetTimer(Some(h), TIMER_FAILS, 1200, None);
 }
 
@@ -1819,6 +2432,7 @@ fn bad_name(what: &str, name: &str) -> Option<String> {
 
 unsafe fn connect(h: HWND) {
     set_status(h, ""); // an earlier message is out of date now
+    quick_cred(h);
     let server = text(h, ID_SERVER).trim().to_string();
     if server.is_empty() { set_status(h, "Enter computer name"); return; }
     let (host, port) = split_port(&server);
@@ -1832,8 +2446,7 @@ unsafe fn connect(h: HWND) {
         if checked(h, ID_MON) { " on all monitors" } else { "" }, if admin { ", admin mode" } else { "" }));
     if let Some(m) = bad_name("computer", &server) { set_error(h, &m); return; }
     if gw.mode == 1 { if let Some(m) = bad_name("gateway", gw.host.trim()) { set_error(h, &m); return; } }
-    // remember the connection; the device list only when the checkbox is on
-    remember(h, &server, &user_now, if gw.mode == 1 { gw.host.trim() } else { "" }, checked(h, ID_SAVECONN));
+    remember(h, &server, &user_now, if gw.mode == 1 { gw.host.trim() } else { "" }, false);
     if gw.mode == 1 && gw.host.trim().is_empty() { set_error(h, "Enter the gateway server name"); return; }
     if gw.mode == 1 && gw.logon == 3 && gw.token.trim().is_empty() { set_error(h, "Enter the gateway access token"); return; }
     if gw.mode == 1 && (gw.logon == 4 || gw.logon == 5) {
@@ -1969,38 +2582,66 @@ unsafe fn connect(h: HWND) {
     let sink_ok = cp_out.is_some();
     if !sink_ok {
         ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
-            server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None }));
+            server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
         connect_failed(h, id, format!("Cannot receive events from the RDP control ({why}); not connecting"));
         return;
     }
     ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
-        server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None }));
+        server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
     update_cred_btns(h);
-    match rdp.call("Connect") {
-        Ok(_) => {
-            let _ = ShowWindow(sess, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
-            // the launcher stays as it is; the new session takes the focus
-            let _ = SetForegroundWindow(sess);
-            SetTimer(Some(h), TIMER_NET, 5000, None);
-            // Through a gateway the control reports its own errors. The two checks below would be wrong there: a private
-            // access client (ZTSA) can take longer to open the way, and so can typing a password when the control asks for one
-            if gw.mode != 1 {
-                SetTimer(Some(sess), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None);
-                // the computer's port is tested while the control connects
-                let (sid, main) = (id, h.0 as isize);
-                let (hh, pp) = split_port(&server);
-                let target = (hh, pp.unwrap_or(3389), false);
-                std::thread::spawn(move || {
-                    if let Err(e) = reach_check(&target.0, target.1, target.2) {
-                        CONN_ERR.lock().unwrap().push((sid, e));
-                        unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_CONNECT_FAIL, WPARAM(sid as usize), LPARAM(0)); }
-                    }
-                });
-            }
-            if !failed.is_empty() { log_line(&format!("#{id} {server}: settings not applied: {}", failed.join(", "))); }
-        }
-        Err(e) => connect_failed(h, id, format!("Connect failed: {}", err_text(&e))),
+    if !failed.is_empty() { log_line(&format!("#{id} {server}: settings not applied: {}", failed.join(", "))); }
+    // Through a gateway the control reports its own errors. A test of our own would be wrong there: a private access
+    // client (ZTSA) can take longer to open the way. The window stays hidden until there is something to see, unless
+    // the control may have to ask for a user name or password
+    if gw.mode == 1 {
+        let gw_ready = gw.logon == 3 || (gw.logon >= 4 && GW_CRED.with(|c| { let c = c.borrow(); !c.1.is_empty() && !c.2.is_empty() }));
+        start_session(h, id, gw_ready && !user.is_empty() && !pass.is_empty());
+        return;
     }
+    // directly: the computer must answer first, so that no window opens for one that cannot be reached
+    show_waiting(h);
+    let main = h.0 as isize;
+    let port = port.unwrap_or(3389);
+    std::thread::spawn(move || {
+        let m = match reach_check(&host, port) {
+            Ok(()) => WM_CONNECT_GO,
+            Err(e) => { CONN_ERR.lock().unwrap().push((id, e)); WM_CONNECT_FAIL }
+        };
+        unsafe { let _ = PostMessageW(Some(HWND(main as *mut c_void)), m, WPARAM(id as usize), LPARAM(0)); }
+    });
+}
+
+// tells the control to connect; `hidden`: its window opens later, see on_event
+unsafe fn start_session(h: HWND, id: u32, hidden: bool) {
+    let Some((win, rdp, via_gw)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == id).map(|x| (x.win, x.rdp.clone(), x.via_gw))) else { return };
+    if let Err(e) = rdp.call("Connect") {
+        connect_failed(h, id, format!("Connect failed: {}", err_text(&e)));
+        return;
+    }
+    if hidden { SetTimer(Some(win), TIMER_REVEAL, REVEAL_MS, None); } else { reveal(win); }
+    show_waiting(h);
+    SetTimer(Some(h), TIMER_NET, 5000, None);
+    // not through a gateway: typing a password when the control asks for one can take longer than this
+    if !via_gw { SetTimer(Some(win), TIMER_CONNECT, CONNECT_TIMEOUT_MS, None); }
+}
+
+// opens a session window that is still hidden, and gives it the focus
+unsafe fn reveal(win: HWND) {
+    let _ = KillTimer(Some(win), TIMER_REVEAL);
+    if IsWindowVisible(win).as_bool() { return; }
+    let Some((full, main)) = ST.with(|s| { let s = s.borrow(); s.sessions.iter().find(|x| x.win == win).map(|x| (x.full, s.main)) }) else { return };
+    let _ = ShowWindow(win, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
+    // a question the control is asking (certificate, password) keeps the focus
+    let _ = SetForegroundWindow(GetLastActivePopup(win));
+    show_waiting(main);
+}
+
+// the bottom line names the computers whose window is not open yet, and is empty when there are none
+unsafe fn show_waiting(h: HWND) {
+    let list: Vec<(HWND, String)> = ST.with(|s| s.borrow().sessions.iter().map(|x| (x.win, x.server.clone())).collect());
+    let names: Vec<String> = list.into_iter().filter(|x| !IsWindowVisible(x.0).as_bool()).map(|x| x.1).collect();
+    if !names.is_empty() { set_text(h, ID_STATUS, &format!("Connecting to {}...", names.join(", "))); }
+    else if text(h, ID_STATUS).starts_with("Connecting to ") { set_text(h, ID_STATUS, ""); }
 }
 
 // ================= left-side views: device list (stage 2) =================
@@ -2050,10 +2691,12 @@ unsafe fn selected_device(h: HWND) -> Option<usize> {
 
 // Connect button or Enter: the form when it is showing, otherwise the selected device
 unsafe fn enter_pressed(h: HWND) {
+    if drawer_open() { save_connection(h, false); return; }
     match cur_view() {
-        0 => if FORM_PAGE.with(|f| f.get()) != PAGE_QUICK { save_connection(h) } else { connect(h) },
+        0 => connect(h),
         1 | 2 => { if selected_rows(h).len() > 1 { batch_connect(h); } else { list_connect(h); } }
-        _ => saved_edit(h), // credentials / gateways: Enter edits the selected one
+        3 | 4 => saved_edit(h), // credentials / gateways: Enter edits the selected one
+        _ => {}
     }
 }
 
@@ -2061,11 +2704,7 @@ unsafe fn enter_pressed(h: HWND) {
 unsafe fn list_connect(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
     let d = ST.with(|s| s.borrow().devices[i].clone());
-    // connect from the list: the list stays on screen, only the form values are filled in
-    EDIT_IDX.with(|e| e.set(None));
-    set_check(h, ID_SAVECONN, false);
-    apply_device(h, &d);
-    connect(h);
+    connect_device(h, &d);
 }
 
 unsafe fn list_fav(h: HWND) {
@@ -2083,8 +2722,8 @@ unsafe fn list_fav(h: HWND) {
 unsafe fn list_delete(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select a device first"); return };
     let name = ST.with(|s| s.borrow().devices[i].name.clone());
-    let msg = HSTRING::from(format!("Remove \"{name}\" from the device list?\n\nSaved passwords are kept."));
-    if msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    let title = ST.with(|s| device_title(&s.borrow().devices[i]));
+    if !ask(h, "\u{E74D}", format!("Delete {title}?"), "It is removed from the device list.", "Saved passwords are kept.", "Cancel", "Delete") { return; }
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.devices.remove(i);
@@ -2109,8 +2748,7 @@ unsafe fn batch_connect(h: HWND) {
     let mut skipped: Vec<String> = vec![];
     for d in devs {
         if !device_has_pw(&d) { skipped.push(d.name.clone()); continue; }
-        apply_device(h, &d);
-        connect(h);
+        connect_device(h, &d);
     }
     if !skipped.is_empty() { set_error(h, &format!("Needs a password, connect these one at a time: {}", skipped.join(", "))); }
 }
@@ -2120,8 +2758,7 @@ unsafe fn batch_delete(h: HWND) {
     let mut idx = selected_devices(h);
     let n = idx.len();
     if n == 0 { return; }
-    let msg = HSTRING::from(format!("Delete {n} devices?\n\nTheir saved settings are removed. Saved passwords are kept."));
-    if msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    if !ask(h, "\u{E74D}", if n == 1 { "Delete 1 device?".into() } else { format!("Delete {n} devices?") }, "Their saved settings are removed.", "Saved passwords are kept.", "Cancel", "Delete") { return; }
     idx.sort_unstable_by(|a, b| b.cmp(a)); // highest index first, so the lower ones stay valid
     ST.with(|s| {
         let mut s = s.borrow_mut();
@@ -2143,7 +2780,7 @@ fn enc_secret(s: &str) -> String {
 fn next_id(s: &State) -> u64 {
     s.creds.iter().map(|c| c.id).chain(s.gws.iter().map(|g| g.id)).max().unwrap_or(0) + 1
 }
-unsafe fn cur_view() -> u8 { ST.with(|s| s.borrow().view) }
+fn cur_view() -> u8 { ST.with(|s| s.borrow().view) }
 
 // the saved credential and gateway a device is linked to, if any
 fn linked(d: &Device) -> (Option<SavedCred>, Option<SavedGw>) {
@@ -2191,163 +2828,153 @@ unsafe fn device_has_pw(d: &Device) -> bool {
     matches!(read_cred(&d.name), Some((u, Some(_))) if user_matches(&d.user, &u))
 }
 
-// ---- small form dialog: one row per field, OK and Cancel ----
+// ---- the credential and gateway box: a label above each field, Cancel and Save ----
 #[derive(Clone)]
 enum Kind { Text(String), Secret(String), Choice(Vec<String>, usize), Check(bool) }
 #[derive(Clone)]
 struct Field { label: String, kind: Kind, when: Option<(usize, usize)> } // shown only when field j's choice is `want`
 thread_local! {
     static FORM_FIELDS: RefCell<Vec<Field>> = RefCell::new(vec![]);
-    static FORM_OUT: RefCell<Option<Vec<String>>> = RefCell::new(None);
-    static FORM_DONE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static FORM_FRAMES: RefCell<Vec<(RECT, isize)>> = RefCell::new(vec![]); // the painted frames of the text boxes
     static FORM_REQUIRED: RefCell<Vec<usize>> = RefCell::new(vec![]);
 }
 
 // returns the field values as text (choices as their index, checkboxes as 1/0), or None on Cancel
 unsafe fn form_dialog(main: HWND, title: &str, fields: Vec<Field>, required: &[usize]) -> Option<Vec<String>> {
     let hi = GetModuleHandleW(None).unwrap();
-    let wc = WNDCLASSW {
-        lpfnWndProc: Some(form_proc), hInstance: hi.into(), lpszClassName: w!("RmForm"),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
-        hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _), ..Default::default()
-    };
-    RegisterClassW(&wc); // 2nd call fails harmlessly
-    let n = fields.len() as i32;
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT { left: 0, top: 0, right: sc(390), bottom: sc(50 + 34 * n) };
-    let _ = AdjustWindowRect(&mut rc, style, false);
-    let mut mr = RECT::default();
-    let _ = GetWindowRect(main, &mut mr);
-    let d = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("RmForm"), &HSTRING::from(title), style,
-        mr.left + sc(30), mr.top + sc(40), rc.right - rc.left, rc.bottom - rc.top,
-        Some(main), None, Some(hi.into()), None).unwrap();
-
-    set_dark_titlebar(d);
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(form_proc), hInstance: hi.into(), lpszClassName: w!("RmForm"),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() }); // 2nd call fails harmlessly
+    let d = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmForm"), &HSTRING::from(title), WS_POPUP | WS_CLIPCHILDREN,
+        0, 0, sc(CHOICE_W), 10, Some(main), None, Some(hi.into()), None).unwrap();
     let t = WS_TABSTOP.0;
-    let (auto, pw) = (0x80u32, 0x20u32);
+    let font = |c: HWND, px: i32, weight: i32| { SendMessageW(c, WM_SETFONT, Some(WPARAM(ui_font(px, weight, "Segoe UI").0 as usize)), Some(LPARAM(0))); };
+    font(mk(d, "STATIC", title, 0x80, 22, 20, CHOICE_W - 44, 24, FORM_TITLE), 16, 600);
     for (i, f) in fields.iter().enumerate() {
-        let y = 14 + 34 * i as i32;
         let id = FORM_ID + i as isize;
-        match &f.kind {
-            Kind::Text(v) => {
-                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
-                mk(d, "EDIT", v, auto | t, 140, y, 236, 22, id);
-            }
-            Kind::Secret(v) => {
-                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
-                mk(d, "EDIT", v, auto | pw | t, 140, y, 236, 22, id);
-            }
+        if !matches!(f.kind, Kind::Check(_)) { font(mk(d, "STATIC", &f.label, 0x80, 0, 0, 10, 18, LBL_BASE + i as isize), 12, 400); }
+        let c = match &f.kind {
+            // "Edit" without a border of its own: the box paints the frame
+            Kind::Text(v) => mk(d, "Edit", v, 0x80 | t, 0, 0, 10, 18, id),
+            Kind::Secret(v) => mk(d, "Edit", v, 0x80 | 0x20 | t, 0, 0, 10, 18, id),
             Kind::Choice(items, sel) => {
-                mk(d, "STATIC", &f.label, 0, 14, y + 4, 120, 18, LBL_BASE + i as isize);
-                let c = mk(d, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 140, y, 236, 150, id);
+                let c = mk(d, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 0, 0, 10, 260, id);
                 let refs: Vec<&str> = items.iter().map(|s| s.as_str()).collect();
                 combo_fill(c, &refs, *sel);
+                c
             }
             Kind::Check(on) => {
-                let c = mk(d, "BUTTON", &f.label, 3 | t, 14, y, 362, 20, id);
+                let c = mk(d, "BUTTON", &f.label, 3 | t, 0, 0, 10, 20, id);
                 SendMessageW(c, BM_SETCHECK, Some(WPARAM(*on as usize)), None);
+                c
             }
-        }
+        };
+        font(c, 13, 400);
+        if class_is(c, "combobox") { SendMessageW(c, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(sc(26) as isize))); }
     }
-    let by = 10 + 34 * n;
-    mk(d, "BUTTON", "OK", 1 | t, 200, by, 80, 26, 1);
-    mk(d, "BUTTON", "Cancel", t, 290, by, 80, 26, 2);
+    font(mk(d, "STATIC", "", 0x80, 0, 0, 10, 18, FORM_NOTE), 13, 400);
+    mk(d, "BUTTON", "Cancel", t, 0, 0, 10, 32, 2);
+    mk(d, "BUTTON", "Save", 1 | t, 0, 0, 10, 32, 1);
+    skin_children(d);
 
     FORM_FIELDS.with(|f| *f.borrow_mut() = fields);
     FORM_REQUIRED.with(|r| *r.borrow_mut() = required.to_vec());
     form_relayout(d);
-    FORM_DONE.with(|c| c.set(false));
-    FORM_OUT.with(|o| *o.borrow_mut() = None);
-    DIALOGS.with(|c| c.set(c.get() + 1));
-    let _ = EnableWindow(main, false);
-    let _ = ShowWindow(d, SW_SHOW);
-    let _ = SetFocus(Some(dget(d, FORM_ID))); // first field
-    let mut msg = MSG::default();
-    while !FORM_DONE.with(|c| c.get()) && GetMessageW(&mut msg, None, 0, 0).into() {
-        if select_all_key(&msg) { continue; }
-        if !IsDialogMessageW(d, &msg).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    DIALOGS.with(|c| c.set(c.get() - 1));
-    let _ = EnableWindow(main, true);
-    let _ = SetForegroundWindow(main);
-    FORM_OUT.with(|o| o.borrow_mut().take())
+    run_box(main, d, FORM_ID, |b| (b == 1).then(|| form_values(d))).flatten()
 }
-// stacks the visible fields, hides the others, and resizes the dialog to fit
+// stacks the visible fields, hides the others, and resizes the box to fit
 unsafe fn form_relayout(d: HWND) {
     let fields = FORM_FIELDS.with(|f| f.borrow().clone());
-    let mut y = 14;
-    let mut shown = 0;
+    let (x, w) = (22, CHOICE_W - 44);
+    let mut y = 58;
+    let mut frames = vec![];
+    let place = |c: HWND, x: i32, y: i32, w: i32, h: i32| { let _ = MoveWindow(c, sc(x), sc(y), sc(w), sc(h), true); };
     for (i, f) in fields.iter().enumerate() {
         let on = match f.when {
             Some((j, want)) => SendMessageW(dget(d, FORM_ID + j as isize), CB_GETCURSEL, None, None).0 as usize == want,
             None => true,
         };
-        let lbl = dget(d, LBL_BASE + i as isize);
-        let ctl = dget(d, FORM_ID + i as isize);
-        let sw = if on { SW_SHOW } else { SW_HIDE };
-        let _ = ShowWindow(lbl, sw);
-        let _ = ShowWindow(ctl, sw);
+        let (id, lbl) = (FORM_ID + i as isize, dget(d, LBL_BASE + i as isize));
+        let c = dget(d, id);
+        for k in [lbl, c] { let _ = ShowWindow(k, if on { SW_SHOW } else { SW_HIDE }); }
         if !on { continue; }
-        match &f.kind {
-            Kind::Check(_) => { let _ = MoveWindow(ctl, sc(14), sc(y), sc(362), sc(20), true); }
-            Kind::Choice(_, _) => {
-                let _ = MoveWindow(lbl, sc(14), sc(y + 4), sc(120), sc(18), true);
-                let _ = MoveWindow(ctl, sc(140), sc(y), sc(236), sc(150), true);
-            }
-            _ => {
-                let _ = MoveWindow(lbl, sc(14), sc(y + 4), sc(120), sc(18), true);
-                let _ = MoveWindow(ctl, sc(140), sc(y), sc(236), sc(22), true);
-            }
+        if let Kind::Check(_) = f.kind { place(c, x, y, w, 22); y += 30; continue; }
+        place(lbl, x, y, w, 18);
+        if let Kind::Choice(..) = f.kind { place(c, x, y + 19, w, 260); }
+        else {
+            place(c, x + 10, y + 26, w - 20, 18);
+            frames.push((RECT { left: sc(x), top: sc(y + 19), right: sc(x + w), bottom: sc(y + 51) }, id));
         }
-        y += 34;
-        shown += 1;
+        y += 61;
     }
-    let by = 10 + 34 * shown;
-    let _ = MoveWindow(dget(d, 1), sc(200), sc(by), sc(80), sc(26), true);
-    let _ = MoveWindow(dget(d, 2), sc(290), sc(by), sc(80), sc(26), true);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    let mut rc = RECT { left: 0, top: 0, right: sc(390), bottom: sc(50 + 34 * shown) };
-    let _ = AdjustWindowRect(&mut rc, style, false);
-    let mut cur = RECT::default();
-    let _ = GetWindowRect(d, &mut cur);
-    let _ = MoveWindow(d, cur.left, cur.top, rc.right - rc.left, rc.bottom - rc.top, true);
+    FORM_FRAMES.with(|f| *f.borrow_mut() = frames);
+    y += 6;
+    place(dget(d, 1), x + w - 72, y, 72, 32);
+    place(dget(d, 2), x + w - 72 - 8 - 78, y, 78, 32);
+    place(dget(d, FORM_NOTE), x, y + 7, w - 72 - 8 - 78 - 10, 18);
+    size_box(d, sc(CHOICE_W), sc(y + 32 + 20));
+    place_box(); // keeps it in the middle; does nothing before the box is shown
+    let _ = InvalidateRect(Some(d), None, true);
 }
 
 unsafe extern "system" fn form_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_COMMAND => {
-            // CBN_SELCHANGE on a field: show or hide the fields that depend on it
-            if ((w.0 >> 16) & 0xffff) == 1 && (w.0 & 0xffff) as isize >= FORM_ID { form_relayout(d); return LRESULT(0); }
-            match (w.0 & 0xffff) as isize {
+            let (id, note) = ((w.0 & 0xffff) as isize, (w.0 >> 16) as u32 & 0xffff);
+            if id >= FORM_ID {
+                match note {
+                    // a list has a new choice: show or hide the fields that depend on it
+                    1 => form_relayout(d),
+                    // a text box got or lost the focus: its frame changes colour
+                    0x100 | 0x200 => {
+                        let r = FORM_FRAMES.with(|f| f.borrow().iter().find(|f| f.1 == id).map(|f| f.0));
+                        if let Some(r) = r { let _ = InvalidateRect(Some(d), Some(&r), true); }
+                    }
+                    0x300 if !window_text(dget(d, FORM_NOTE)).is_empty() => { let _ = SetWindowTextW(dget(d, FORM_NOTE), w!("")); }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            match id {
                 1 => {
-                    // a required field left empty: warn and keep the dialog open
+                    // a required field left empty: say so and keep the box open
                     let required = FORM_REQUIRED.with(|r| r.borrow().clone());
                     let missing = required.into_iter().find(|&i| dtext(d, FORM_ID + i as isize).trim().is_empty());
                     if let Some(i) = missing {
                         let label = FORM_FIELDS.with(|f| f.borrow()[i].label.clone());
-                        msg_box(Some(d), &HSTRING::from(format!("{label} is required.")), w!("rusty-mstsc"), MB_OK | MB_ICONWARNING);
+                        let _ = SetWindowTextW(dget(d, FORM_NOTE), &HSTRING::from(format!("{label} is required")));
                         let _ = SetFocus(Some(dget(d, FORM_ID + i as isize)));
                         return LRESULT(0);
                     }
-                    let v = form_values(d);
-                    FORM_OUT.with(|o| *o.borrow_mut() = Some(v));
-                    form_close(d);
+                    end_box(d, 1);
                 }
-                2 => form_close(d),
+                2 => end_box(d, 2),
                 _ => {}
             }
             LRESULT(0)
         }
-        WM_CLOSE => { form_close(d); LRESULT(0) }
+        WM_CLOSE => { end_box(d, 2); LRESULT(0) }
+        WM_ERASEBKGND => {
+            let dc = HDC(w.0 as *mut c_void);
+            paint_box(d, dc);
+            for (r, id) in FORM_FRAMES.with(|f| f.borrow().clone()) { paint_field(dc, r, dget(d, id)); }
+            LRESULT(1)
+        }
+        // a click on the frame around a text box goes to the text box
+        WM_LBUTTONDOWN => {
+            let (x, y) = ((l.0 & 0xffff) as i16 as i32, ((l.0 >> 16) & 0xffff) as i16 as i32);
+            let hit = FORM_FRAMES.with(|f| f.borrow().iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|f| f.1));
+            if let Some(id) = hit { let _ = SetFocus(Some(dget(d, id))); }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let (p, dc) = (pal(), HDC(w.0 as *mut c_void));
+            let id = GetDlgCtrlID(HWND(l.0 as *mut c_void)) as isize;
+            SetTextColor(dc, if id == FORM_NOTE { p.nav_active_text } else if (LBL_BASE..FORM_TITLE).contains(&id) { p.muted } else { p.text });
+            SetBkColor(dc, p.surface);
+            LRESULT(static_brush(p.surface).0 as isize)
+        }
         _ => DefWindowProcW(d, m, w, l),
     }
-}
-unsafe fn form_close(d: HWND) {
-    FORM_DONE.with(|c| c.set(true));
-    let _ = DestroyWindow(d);
 }
 unsafe fn form_values(d: HWND) -> Vec<String> {
     let fields = FORM_FIELDS.with(|f| f.borrow().clone());
@@ -2363,10 +2990,6 @@ unsafe fn form_values(d: HWND) -> Vec<String> {
     }
     out
 }
-unsafe fn ask_yes_no(h: HWND, msg: &str) -> bool {
-    msg_box(Some(h), &HSTRING::from(msg), w!("rusty-mstsc"), MB_YESNO | MB_ICONQUESTION) == IDYES
-}
-
 // ---- editors ----
 // credential: name, user name, password. Returns None on Cancel or when name/user are empty.
 unsafe fn cred_form(h: HWND, old: Option<&SavedCred>) -> Option<SavedCred> {
@@ -2453,7 +3076,7 @@ unsafe fn saved_delete(h: HWND) {
     let Some(i) = selected_device(h) else { set_status(h, "Select one first"); return };
     if cur_view() == 3 {
         let (id, name) = ST.with(|s| { let s = s.borrow(); (s.creds[i].id, s.creds[i].name.clone()) });
-        if !ask_yes_no(h, &format!("Delete the credential \"{name}\"?\n\nDevices that use it will have no credential.")) { return; }
+        if !ask(h, "\u{E74D}", format!("Delete the credential {name}?"), "Devices that use it will have no credential.", "", "Cancel", "Delete") { return; }
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.creds.remove(i);
@@ -2461,7 +3084,7 @@ unsafe fn saved_delete(h: HWND) {
         });
     } else {
         let (id, name) = ST.with(|s| { let s = s.borrow(); (s.gws[i].id, s.gws[i].name.clone()) });
-        if !ask_yes_no(h, &format!("Delete the gateway \"{name}\"?\n\nDevices that use it will connect without a gateway.")) { return; }
+        if !ask(h, "\u{E74D}", format!("Delete the gateway {name}?"), "Devices that use it will connect without a gateway.", "", "Cancel", "Delete") { return; }
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.gws.remove(i);
@@ -2503,6 +3126,7 @@ unsafe fn disconnect(h: HWND, id: u32) {
     if let Some(cp) = &x.cp { let _ = cp.Unadvise(x.cookie); }
     if x.rdp.get_i32("Connected") != 0 { let _ = x.rdp.call("Disconnect"); }
     let _ = DestroyWindow(x.win);
+    show_waiting(h);
     refresh_list(h); // the Live column changes when a session ends
     if none_left { show_main(h); }
 }
@@ -2514,19 +3138,19 @@ unsafe fn close_session(h: HWND, win: HWND) {
     let Some((id, rdp, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.win == win)
         .map(|x| (x.id, x.rdp.clone(), x.server.clone()))) else { return };
     if rdp.get_i32("Connected") == 1 {
-        let msg = HSTRING::from(format!("Disconnect from {server}?\n\nPrograms keep running on the remote computer."));
-        if msg_box(Some(win), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) != IDOK { return; }
+        if !ask(win, "\u{E7E8}", format!("Disconnect from {server}?"), "Programs keep running on the remote computer.", "", "Cancel", "Disconnect") { return; }
     }
     log_line(&format!("#{id} {server}: closed by the user"));
     disconnect(h, id);
 }
 // true = OK to close the application
-unsafe fn confirm_exit(h: HWND) -> bool {
+unsafe fn confirm_exit(h: HWND, update: bool) -> bool {
     let n = ST.with(|s| s.borrow().sessions.len());
     if n == 0 { return true; }
     show_main(h); // box must be visible even if launcher is minimized
-    let msg = HSTRING::from(format!("{n} active session(s). Disconnect all and close?"));
-    msg_box(Some(h), &msg, w!("rusty-mstsc"), MB_OKCANCEL | MB_ICONQUESTION) == IDOK
+    let (title, yes) = if update { ("Restart rusty-mstsc to update?", "Disconnect and restart") } else { ("Close rusty-mstsc?", "Disconnect and close") };
+    let text = if n == 1 { "1 session is open. It will be disconnected.".to_string() } else { format!("{n} sessions are open. They will be disconnected.") };
+    ask(h, "\u{E7E8}", title.into(), &text, "Programs keep running on the remote computers.", "Cancel", yes)
 }
 
 // a session signed in: its device's "last connected" time becomes now
@@ -2549,6 +3173,8 @@ unsafe fn mark_connected(h: HWND, sid: u32) {
 
 unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
     let Some((win, server)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == sid).map(|x| (x.win, x.server.clone()))) else { return };
+    // connected, signed in, or a certificate question: time to show the window
+    if matches!(ev, 2 | 3 | 18) { reveal(win); }
     match ev {
         // connected, still signing in
         2 => log_line(&format!("#{sid} connected to {server}, signing in")),
@@ -2561,6 +3187,7 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
                     set_full(win, true);
                     if rdp.get_i32("FullScreen") == 0 { rdp.set("FullScreen", true, &mut vec![]); }
                 }
+                ST.with(|s| if let Some(x) = s.borrow_mut().sessions.iter_mut().find(|x| x.id == sid) { x.live = true; });
                 mark_connected(h, sid);
             }
             SetTimer(Some(win), TIMER_RESIZE, 600, None);
@@ -2576,7 +3203,7 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
                 log_line(&format!("#{sid} {server}: {msg}{}{}", ext_text(ext), if says.is_empty() { String::new() } else { format!("; Windows says: {says}") }));
             }
             // a code without a text of its own here: show Windows' explanation
-            let msg = if ev == 4 && reason_text(arg) == format!("code {arg}") && !says.is_empty() { format!("Disconnected: {says} ({arg})") } else { msg };
+            let msg = if ev == 4 && reason_text(arg) == format!("code {arg}") && !says.is_empty() { format!("Disconnected: {} (code {arg})", says.trim_end_matches('.')) } else { msg };
             if ev == 10 || arg > 3 {
                 connect_failed(h, sid, msg); // closes the session and offers Retry
             } else {
@@ -2584,7 +3211,8 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
             }
         }
         // the connection bar or Ctrl+Alt+Break: this window does the full screen part itself
-        8 => set_full(win, true),
+        // while the window is still hidden this waits for the sign-in (3), which does the same
+        8 => if IsWindowVisible(win).as_bool() { set_full(win, true) },
         9 => set_full(win, false),
         14 => { let _ = ShowWindow(win, SW_MINIMIZE); }
         11 => log_line(&format!("#{sid} {server}: warning {arg} from the RDP control")),
@@ -2604,12 +3232,12 @@ unsafe fn ask_file(h: HWND) {
     let user = form_cred(h).map(|c| c.user).unwrap_or_default();
     let shares: Vec<&str> = [(ID_DRIVES, "drives"), (ID_CLIP, "clipboard"), (ID_PRINT, "printers"), (ID_SMART, "smart cards"), (ID_MIC, "microphone"), (ID_WEBAUTHN, "Windows Hello and security keys")]
         .iter().filter(|(id, _)| checked(h, *id)).map(|(_, n)| *n).collect();
-    let mut body = format!("Computer: {}\r\n", text(h, ID_SERVER).trim());
-    if gw.mode == 1 { body += &format!("Gateway: {}\r\n", gw.host.trim()); }
-    if !user.is_empty() { body += &format!("User: {user}\r\n"); }
-    if !shares.is_empty() { body += &format!("Shared with that computer: {}\r\n", shares.join(", ")); }
-    body += "\r\nConnect only if you trust where this .rdp file came from.";
-    if choice_dialog(h, "Open .rdp file", &body, &["Connect", "Cancel"]) == 0 { connect(h); } else { log_line("opening a .rdp file was cancelled"); }
+    let mut says = vec![(Say::Title, "Open this .rdp file?".to_string()), (Say::Text, format!("Computer: {}", text(h, ID_SERVER).trim()))];
+    if gw.mode == 1 { says.push((Say::Text, format!("Gateway: {}", gw.host.trim()))); }
+    if !user.is_empty() { says.push((Say::Text, format!("User: {user}"))); }
+    if !shares.is_empty() { says.push((Say::Text, format!("Shared with that computer: {}", shares.join(", ")))); }
+    says.push((Say::Hint, "Connect only if you trust where this file came from.".into()));
+    if choice_dialog(h, "\u{E7BA}", &says, &["Cancel", "Connect"], 0) == 1 { connect(h); } else { log_line("opening a .rdp file was cancelled"); }
 }
 
 unsafe fn apply_args(h: HWND, args: Vec<String>) {
@@ -2639,6 +3267,7 @@ unsafe fn apply_args(h: HWND, args: Vec<String>) {
         }
         set_text(h, ID_SERVER, &v);
         update_cred_btns(h);
+        quick_show_cred(h);
         go = true;
     }
     if full { set_slider(h, 8); ST.with(|s| s.borrow_mut().no_persist = true); }
@@ -2653,6 +3282,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     match m {
         WM_CREATE => { ST.with(|s| s.borrow_mut().main = h); create_controls(h); LRESULT(0) }
         WM_SIZE => { if w.0 != SIZE_MINIMIZED as usize { layout_main(h); } LRESULT(0) }
+        WM_MOVE => { place_drawer(h); LRESULT(0) }
+        // while the drawer is open the title bar stays as it is: both are one program to the user
+        WM_NCACTIVATE if drawer_open() || top_box().is_some() => DefWindowProcW(h, m, WPARAM(1), l),
         // the user finished dragging an edge: keep the size even if the app is later ended without closing
         WM_EXITSIZEMOVE => { if note_size(h) { cfg_save(); } LRESULT(0) }
         WM_GETMINMAXINFO => {
@@ -2667,6 +3299,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_UPDATE_READY => { apply_update(h); LRESULT(0) }
         WM_UPDATE_FAIL => { set_error(h, "Update failed (download or checksum)"); LRESULT(0) }
         WM_SESS_CLOSE => { close_session(h, HWND(w.0 as *mut c_void)); LRESULT(0) }
+        WM_CONNECT_GO => { start_session(h, w.0 as u32, false); LRESULT(0) }
         WM_CONNECT_FAIL => {
             let id = w.0 as u32;
             let msg = { let mut v = CONN_ERR.lock().unwrap(); v.iter().position(|(i, _)| *i == id).map(|p| v.remove(p).1) };
@@ -2678,32 +3311,31 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_CLOSE => {
-            if confirm_exit(h) { persist(h); let _ = DestroyWindow(h); }
+            if confirm_exit(h, false) { persist(h); let _ = DestroyWindow(h); }
             LRESULT(0)
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => main_edit_color(w, l),
         WM_CTLCOLORSTATIC => match main_static_color(w, l) { Some(r) => r, None => DefWindowProcW(h, m, w, l) },
         WM_ERASEBKGND => { paint_main_bg(h, HDC(w.0 as *mut c_void)); LRESULT(1) }
         WM_DRAWITEM => { draw_owner(l); LRESULT(1) }
-        WM_NOTIFY => {
-            // The tab control sends this when the user clicks a different tab
-            let nm = &*(l.0 as *const NMHDR);
-            if nm.idFrom == ID_TAB as usize && nm.code == TCN_SELCHANGE as u32 {
-                let n = SendMessageW(ctl(h, ID_TAB), TCM_GETCURSEL, None, None).0;
-                show_page(h, n.max(0) as usize);
-            }
-            LRESULT(0)
-        }
-        WM_HSCROLL => { update_size_lbl(h); LRESULT(0) }
+        WM_HSCROLL => { update_summary(h); LRESULT(0) }
         WM_COMMAND => {
             let (id, note) = ((w.0 & 0xffff) as isize, ((w.0 >> 16) & 0xffff) as u32);
             match id {
                 // Enter (IsDialogMessage sends IDOK = 1, which is also ID_SERVER; a text box never notifies 0)
                 1 if note == 0 => enter_pressed(h),
                 ID_THEME => toggle_theme(h),
-                ID_CONNECT => { if cur_view() == 0 { connect(h) } else { enter_pressed(h) } }
-                ID_SAVEBTN => save_connection(h),
-                ID_CANCELBTN => edit_cancel(h),
+                ID_CONNECT => { if cur_view() == 0 { connect(h) } }
+                ID_SAVEBTN => save_connection(h, false),
+                ID_SAVEGO => save_connection(h, true),
+                ID_SAVEAS => quick_save_as(h),
+                ID_CANCELBTN | ID_CLOSEX => edit_cancel(h),
+                ID_VIEW_SET => set_view(h, 5),
+                i if (ID_TAB0..ID_TAB0 + 4).contains(&i) => { FORM_TAB.with(|t| t.set((i - ID_TAB0) as usize)); layout_form(h); }
+                i if (ID_DEPTH0..ID_DEPTH0 + 4).contains(&i) => { set_csel(h, ID_COLOR, (i - ID_DEPTH0) as i32); update_summary(h); }
+                ID_THEMESEL if note == 1 => { if (csel(h, ID_THEMESEL) == 1) != DARK.with(|d| d.get()) { toggle_theme(h); } }
+                ID_LOGLAST => open_last_log(),
+                ID_LOGDIR => { ShellExecuteW(None, w!("open"), &HSTRING::from(log_dir().as_os_str()), None, None, SW_SHOWNORMAL); }
                 ID_VIEW_CONNECT => set_view(h, 0),
                 ID_VIEW_FAV => set_view(h, 1),
                 ID_VIEW_DEV => set_view(h, 2),
@@ -2717,6 +3349,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 ID_BATCH_CLEAR => clear_selection(h),
                 ID_LIST => tile_event(h, note),
                 ID_SEARCH if note == 0x300 => refresh_list(h), // EN_CHANGE
+                ID_SEARCH if note == 0x100 || note == 0x200 => { let _ = InvalidateRect(Some(h), None, true); } // focus: the frame changes colour
                 ID_M_CONN => list_connect(h),
                 ID_M_CFG => btn_edit(h),
                 ID_M_FAV => list_fav(h),
@@ -2727,10 +3360,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 ID_M_BDEL => batch_delete(h),
                 ID_M_BCLR => clear_selection(h),
                 ID_SORT if note == 1 => sort_changed(h), // CBN_SELCHANGE
-                ID_PERF if note == 1 => apply_preset(h, csel(h, ID_PERF).max(0) as usize),
+                ID_PERF if note == 1 => { apply_preset(h, csel(h, ID_PERF).max(0) as usize); update_summary(h); }
                 ID_USER if note == 1 => combo_cred_changed(h), // CBN_SELCHANGE
                 ID_GWSEL if note == 1 => combo_gw_changed(h),
-                ID_GWLOGON if note == 1 => { general_layout(h); sync_gw(h); }
+                ID_GWLOGON if note == 1 => { layout_form(h); sync_gw(h); }
                 ID_GWCRED if note == 1 => gw_cred_changed(h),
 				ID_LINK => {
                     let u = HSTRING::from(GITHUB_URL);
@@ -2867,6 +3500,11 @@ fn main() -> Result<()> {
         let (mut ww, mut wh) = (rc.right - rc.left, rc.bottom - rc.top);
         // the size from last time, never smaller than the minimum or larger than the screen
         let last = ST.with(|s| s.borrow().win);
+        // the first start: a comfortable size, if the screen has room for it
+        if last.is_none() {
+            ww = sc(FIRST_W).min(work.right - work.left).max(ww);
+            wh = sc(FIRST_H).min(work.bottom - work.top).max(wh);
+        }
         if let Some(z) = last {
             ww = (z.w * dpi() / z.dpi).min(work.right - work.left).max(ww);
             wh = (z.h * dpi() / z.dpi).min(work.bottom - work.top).max(wh);
@@ -2878,18 +3516,15 @@ fn main() -> Result<()> {
             style | WS_VISIBLE | WS_CLIPCHILDREN, x, y, ww, wh,
             None, None, Some(hi.into()), None)?;
         set_dark_titlebar(main_hwnd);
+        theme_scrollbars(main_hwnd);
         if last.is_some_and(|z| z.max) { let _ = ShowWindow(main_hwnd, SW_SHOWMAXIMIZED); }
-        // last-used settings and computer
+        // last-used settings of Quick Connect
         DEFAULT_UI.with(|d| *d.borrow_mut() = ui_string(main_hwnd));
         let ui = ST.with(|s| s.borrow().ui.clone());
         ui_apply(main_hwnd, &ui);
-        if let Some(e) = ST.with(|s| s.borrow().hist.first().cloned()) {
-            set_text(main_hwnd, ID_SERVER, &e.server);
-            FORM_CRED.with(|c| c.set(cred_id_for_user(&e.user)));
-        }
+        update_summary(main_hwnd);
         update_cred_btns(main_hwnd);
-        let focus = ID_SERVER;
-        let _ = SetFocus(Some(ctl(main_hwnd, focus)));
+        let _ = SetFocus(Some(ctl(main_hwnd, ID_LIST)));
         apply_cli(main_hwnd);
         // cleanup previous exe after update, then background update check
         if let Ok(cur) = std::env::current_exe() { let _ = std::fs::remove_file(format!("{}.old", cur.display())); }
@@ -2906,15 +3541,15 @@ fn main() -> Result<()> {
         while GetMessageW(&mut msg, None, 0, 0).into() {
             if select_all_key(&msg) { continue; }
             let root = GetAncestor(msg.hwnd, GA_ROOT);
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1B && root == main_hwnd && cur_view() == 0 {
-                edit_cancel(main_hwnd);
-                continue;
-            }
+            if wheel_form(&msg) { continue; }
+            if esc_drawer(&msg, root) { continue; }
             // dialog keys only for the launcher: session windows get Tab/Enter/Esc untouched
-            if root != main_hwnd || !IsDialogMessageW(root, &msg).as_bool() {
+            let own = root == main_hwnd || root == drawer_win();
+            if !own || !IsDialogMessageW(root, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if own && msg.message == WM_KEYDOWN && msg.wParam.0 == 9 { show_focus(); }
         }
         cfg_flush();
         log_line("closed");
@@ -2933,7 +3568,7 @@ const TN_ACT: u32 = 10; // 10..13: a quick action on a card, left to right (see 
 const TN_MORE: u32 = 5;     // the "..." button: context menu
 
 #[derive(Clone, Default)]
-struct Tile { title: String, sub: String, fav: bool, heart: bool, when: String, badges: Vec<String> }
+struct Tile { title: String, sub: String, fav: bool, heart: bool, when: String, badges: Vec<String> } // badges of a credential: its password as dots; of a gateway: logon method, when it is used
 #[derive(Default)]
 struct TileSt { items: Vec<Tile>, sel: Vec<usize>, anchor: Option<usize>, scroll: i32, event_row: usize, hover: Option<usize> }
 thread_local! {
@@ -2959,6 +3594,7 @@ struct Theme {
     nav_active_bg: COLORREF,
     nav_active_text: COLORREF,
     pill: COLORREF,
+    track: COLORREF, // a switch that is off
     icon_bg: COLORREF,
     icon_fg: COLORREF,
     sel_bg: COLORREF,
@@ -2973,7 +3609,7 @@ impl Theme {
                 bg: hx(0x0f0f11), surface: hx(0x18181b), border: hx(0x27272a), accent: hx(0xdc2626), accent_hover: hx(0xef4444),
                 text: hx(0xf4f4f5), muted: hx(0xa1a1aa), subtle: hx(0x71717a),
                 nav_active_bg: hx(0x381f21), nav_active_text: hx(0xf87171),
-                pill: hx(0x262629), icon_bg: hx(0x381f21), icon_fg: hx(0xf87171),
+                pill: hx(0x262629), track: hx(0x3f3f46), icon_bg: hx(0x381f21), icon_fg: hx(0xf87171),
                 sel_bg: hx(0x2d1c1f), sel_border: hx(0xef4444), hover_border: hx(0x8b3537),
             }
         } else {
@@ -2982,7 +3618,7 @@ impl Theme {
                 bg: hx(0xfafafa), surface: hx(0xffffff), border: hx(0xe4e4e7), accent: hx(0xdc2626), accent_hover: hx(0xb91c1c),
                 text: hx(0x18181b), muted: hx(0x52525b), subtle: hx(0xa1a1aa),
                 nav_active_bg: hx(0xfef2f2), nav_active_text: hx(0xb91c1c),
-                pill: hx(0xe4e4e7), icon_bg: hx(0xfee2e2), icon_fg: hx(0xdc2626),
+                pill: hx(0xe4e4e7), track: hx(0xd4d4d8), icon_bg: hx(0xfee2e2), icon_fg: hx(0xdc2626),
                 sel_bg: hx(0xfef2f2), sel_border: hx(0xef4444), hover_border: hx(0xf87171),
             }
         }
@@ -3059,13 +3695,12 @@ unsafe fn draw_owner(l: LPARAM) {
     let label = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
     let r = dis.rcItem;
     let dc = dis.hDC;
-    let nav = matches!(id, ID_VIEW_CONNECT | ID_VIEW_FAV | ID_VIEW_DEV | ID_VIEW_CRED | ID_VIEW_GW);
+    let nav = NAV.contains(&id);
     let side = nav || id == ID_THEME;
-    SelectObject(dc, HGDIOBJ(ui_font(if nav { 14 } else { 12 }, 500, "Segoe UI").0));
+    SelectObject(dc, HGDIOBJ(ui_font(if nav { 14 } else if side { 13 } else { 12 }, 500, "Segoe UI").0));
     SetBkMode(dc, TRANSPARENT);
     let primary = matches!(id, ID_DEV_FAV | ID_BATCH_CONN);
-    // the open view, or the list that Edit Device or Add Device was opened from
-    let selected = nav && id == [ID_VIEW_CONNECT, ID_VIEW_FAV, ID_VIEW_DEV, ID_VIEW_CRED, ID_VIEW_GW][nav_view().min(4) as usize];
+    let selected = nav && NAV.get(cur_view() as usize) == Some(&id);
     let white = rgb(255, 255, 255);
     let (fill, line, ink) = if primary {
         (p.accent, None, white)
@@ -3083,9 +3718,25 @@ unsafe fn draw_owner(l: LPARAM) {
         fill_col(dc, RECT { left: r.left, top: r.top + sc(8), right: r.left + sc(3), bottom: r.bottom - sc(8) }, p.accent);
     }
     let sz = text_sz(dc, &label);
-    let tx = if side { r.left + sc(12) } else { r.left + (r.right - r.left - sz.cx) / 2 };
+    let tx = if side { r.left + sc(42) } else { r.left + (r.right - r.left - sz.cx) / 2 };
     let ty = r.top + (r.bottom - r.top - sz.cy) / 2;
+    if id == ID_DEV_FAV {
+        // a plus in front of the text
+        draw_text(dc, tx + sc(9), ty, &label, ink);
+        SelectObject(dc, HGDIOBJ(ui_font(11, 400, "Segoe MDL2 Assets").0));
+        draw_text(dc, tx - sc(9), r.top + (r.bottom - r.top - text_sz(dc, "\u{E710}").cy) / 2, "\u{E710}", ink);
+        return;
+    }
     draw_text(dc, tx, ty, &label, ink);
+    if side {
+        let icon = match id {
+            ID_VIEW_CONNECT => "\u{E945}", ID_VIEW_FAV => "\u{E734}", ID_VIEW_DEV => "\u{E977}", ID_VIEW_CRED => "\u{E8D7}", ID_VIEW_GW => "\u{EA18}", ID_VIEW_SET => "\u{E713}",
+            _ => if DARK.with(|d| d.get()) { "\u{E706}" } else { "\u{E708}" },
+        };
+        let old = SelectObject(dc, HGDIOBJ(ui_font(16, 400, "Segoe MDL2 Assets").0));
+        draw_text(dc, r.left + sc(14), r.top + (r.bottom - r.top - text_sz(dc, icon).cy) / 2, icon, ink);
+        SelectObject(dc, old);
+    }
     if let Some(c) = nav_count(id) {
         let cs = c.to_string();
         let cz = text_sz(dc, &cs);
@@ -3118,6 +3769,18 @@ unsafe fn paint_main_bg(h: HWND, dc: HDC) {
     // the caption above the views
     SelectObject(dc, HGDIOBJ(ui_font(10, 600, "Segoe UI").0));
     draw_text(dc, sc(16), sc(54), "WORKSPACE", p.subtle);
+    // the rule above Settings
+    fill_col(dc, RECT { left: sc(10), top: rc.bottom - sc(96), right: sc(SIDE_W - 10), bottom: rc.bottom - sc(96) + 1 }, p.border);
+    // the frame of the search box, with a magnifying glass
+    let find = ctl(h, ID_SEARCH);
+    if IsWindowVisible(find).as_bool() {
+        let r = rect_in_parent(find);
+        let f = RECT { left: r.left - sc(32), top: r.top - sc(6), right: r.right + sc(10), bottom: r.bottom + sc(6) };
+        paint_field(dc, f, find);
+        SelectObject(dc, HGDIOBJ(ui_font(13, 400, "Segoe MDL2 Assets").0));
+        let g = "\u{E721}";
+        draw_text(dc, f.left + sc(11), f.top + (f.bottom - f.top - text_sz(dc, g).cy) / 2, g, p.subtle);
+    }
 }
 
 // one solid brush per colour, kept for the life of the program (a few colours at most)
@@ -3164,8 +3827,7 @@ unsafe fn main_edit_color(w: WPARAM, _l: LPARAM) -> LRESULT {
 const SKIN_COMBO: usize = 1;
 const SKIN_CHECK: usize = 2;
 const SKIN_PUSH: usize = 3;
-const SKIN_TAB: usize = 4;
-const SKIN_EDIT: usize = 5;
+const SKIN_SWITCH: usize = 4;
 const SKIN_SLIDER: usize = 6;
 
 unsafe fn class_is(w: HWND, name: &str) -> bool {
@@ -3173,8 +3835,6 @@ unsafe fn class_is(w: HWND, name: &str) -> bool {
     let n = GetClassNameW(w, &mut b).max(0) as usize;
     String::from_utf16_lossy(&b[..n]).eq_ignore_ascii_case(name)
 }
-unsafe fn is_group(w: HWND) -> bool { class_is(w, "button") && GetWindowLongW(w, GWL_STYLE) & 0xF == 7 }
-
 // a control's rectangle in its parent's client area
 unsafe fn rect_in_parent(c: HWND) -> RECT {
     let mut r = RECT::default();
@@ -3183,51 +3843,22 @@ unsafe fn rect_in_parent(c: HWND) -> RECT {
     let _ = ScreenToClient(GetParent(c).unwrap_or_default(), &mut pt);
     RECT { left: pt.x, top: pt.y, right: pt.x + r.right - r.left, bottom: pt.y + r.bottom - r.top }
 }
-// the group boxes of a page are never shown; they only give the place and title of the cards painted for them
-// (they never move, so they are looked up once per page)
-unsafe fn cards(page: HWND) -> std::rc::Rc<Vec<(RECT, String)>> {
-    type Known = Vec<(isize, std::rc::Rc<Vec<(RECT, String)>>)>;
-    thread_local! { static KNOWN: RefCell<Known> = const { RefCell::new(vec![]) }; }
-    let key = page.0 as isize;
-    if let Some(v) = KNOWN.with(|k| k.borrow().iter().find(|(p, _)| *p == key).map(|(_, v)| v.clone())) { return v; }
-    let mut v = vec![];
-    let mut c = GetWindow(page, GW_CHILD).unwrap_or_default();
-    while !c.0.is_null() {
-        if is_group(c) {
-            let mut r = rect_in_parent(c);
-            r.top -= sc(4);
-            v.push((r, window_text(c)));
-        }
-        c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
-    }
-    let v = std::rc::Rc::new(v);
-    KNOWN.with(|k| k.borrow_mut().push((key, v.clone())));
-    v
-}
 unsafe fn window_text(c: HWND) -> String {
     let mut b = [0u16; 260];
     let n = GetWindowTextW(c, &mut b).max(0) as usize;
     String::from_utf16_lossy(&b[..n])
 }
-// the colour behind a control: a card, or the page itself
+// the colour behind a control: the card it is on, or the page
 unsafe fn behind(c: HWND) -> COLORREF {
     let p = pal();
+    let parent = GetParent(c).unwrap_or_default();
+    if parent == drawer_win() || is_box(parent) { return p.surface; }
+    if parent != host_win() { return p.bg; }
     let r = rect_in_parent(c);
-    let on_card = cards(GetParent(c).unwrap_or_default()).iter().any(|(k, _)| r.left >= k.left && r.right <= k.right + sc(8) && r.top >= k.top && r.bottom <= k.bottom);
-    if on_card { p.surface } else { p.bg }
-}
-unsafe fn paint_page(h: HWND, dc: HDC) {
-    let p = pal();
-    let mut rc = RECT::default();
-    let _ = GetClientRect(h, &mut rc);
-    fill_col(dc, rc, p.bg);
-    SetBkMode(dc, TRANSPARENT);
-    let old = SelectObject(dc, HGDIOBJ(ui_font(12, 600, "Segoe UI").0));
-    for (r, title) in cards(h).iter() {
-        round_box(dc, *r, Some(p.surface), Some(p.border), sc(10));
-        draw_text(dc, r.left + sc(12), r.top + sc(4), title, p.text);
-    }
-    SelectObject(dc, old);
+    let (x, y) = ((r.left + r.right) / 2, r.top + 2);
+    let card = LAYOUT.with(|l| l.borrow().it.iter().rev().find_map(|i| match i {
+        It::Card(k, tint) if x >= k.left && x < k.right && y >= k.top && y < k.bottom => Some(*tint), _ => None }));
+    match card { Some(true) => p.sel_bg, Some(false) => p.surface, None => if drawer_open() { p.surface } else { p.bg } }
 }
 
 // hands every standard control in a window to skin_proc
@@ -3235,11 +3866,9 @@ unsafe fn skin_children(parent: HWND) {
     let mut c = GetWindow(parent, GW_CHILD).unwrap_or_default();
     while !c.0.is_null() {
         let kind = if class_is(c, "combobox") { SKIN_COMBO }
-            else if class_is(c, "edit") { SKIN_EDIT }
-            else if class_is(c, "SysTabControl32") { SKIN_TAB }
             else if class_is(c, "msctls_trackbar32") { SKIN_SLIDER }
             else if class_is(c, "button") {
-                match GetWindowLongW(c, GWL_STYLE) & 0xF { 0 | 1 => SKIN_PUSH, 3 => SKIN_CHECK, 7 => { let _ = ShowWindow(c, SW_HIDE); 0 } _ => 0 }
+                match GetWindowLongW(c, GWL_STYLE) & 0xF { 0 | 1 => SKIN_PUSH, 3 if SWITCHES.iter().any(|s| s.0 == GetDlgCtrlID(c) as isize) => SKIN_SWITCH, 3 => SKIN_CHECK, _ => 0 }
             } else { 0 };
         if kind != 0 { let _ = SetWindowSubclass(c, Some(skin_proc), 1, kind); }
         c = GetWindow(c, GW_HWNDNEXT).unwrap_or_default();
@@ -3247,25 +3876,6 @@ unsafe fn skin_children(parent: HWND) {
 }
 
 unsafe extern "system" fn skin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: usize, kind: usize) -> LRESULT {
-    if kind == SKIN_EDIT {
-        // the text is the edit box's own; only its frame is painted here
-        if m != WM_NCPAINT { return DefSubclassProc(h, m, w, l); }
-        let p = pal();
-        let dc = GetWindowDC(Some(h));
-        let mut r = RECT::default();
-        let _ = GetWindowRect(h, &mut r);
-        let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-        let mut cl = RECT::default();
-        let _ = GetClientRect(h, &mut cl);
-        let mut o = POINT::default();
-        let _ = ClientToScreen(h, &mut o);
-        let (ox, oy) = (o.x - r.left, o.y - r.top);
-        ExcludeClipRect(dc, ox, oy, ox + cl.right, oy + cl.bottom);
-        fill_col(dc, RECT { left: 0, top: 0, right: rw, bottom: rh }, p.border);
-        fill_col(dc, RECT { left: 1, top: 1, right: rw - 1, bottom: rh - 1 }, if IsWindowEnabled(h).as_bool() { p.surface } else { p.bg });
-        ReleaseDC(Some(h), dc);
-        return LRESULT(0);
-    }
     match m {
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
@@ -3282,7 +3892,7 @@ unsafe extern "system" fn skin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: 
             let mem = CreateCompatibleDC(Some(dc));
             let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
             let ob = SelectObject(mem, HGDIOBJ(bmp.0));
-            let of = SelectObject(mem, HGDIOBJ(ST.with(|s| s.borrow().font).0));
+            let of = SelectObject(mem, HGDIOBJ(SendMessageW(h, WM_GETFONT, None, None).0 as *mut c_void));
             SetBkMode(mem, TRANSPARENT);
             paint_skin(h, mem, rc, kind);
             let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
@@ -3300,7 +3910,7 @@ unsafe extern "system" fn skin_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: 
     let dragging = m == WM_MOUSEMOVE && kind == SKIN_SLIDER && w.0 & 1 != 0;
     if dragging || matches!(m, WM_ENABLE | WM_SETTEXT | WM_SETFOCUS | WM_KILLFOCUS | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
         | WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_COMMAND | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_MOUSELEAVE | WM_UPDATEUISTATE
-        | BM_SETCHECK | BM_SETSTATE | BM_SETSTYLE | CB_SETCURSEL | CB_RESETCONTENT | CB_SHOWDROPDOWN | TCM_SETCURSEL)
+        | BM_SETCHECK | BM_SETSTATE | BM_SETSTYLE | CB_SETCURSEL | CB_RESETCONTENT | CB_SHOWDROPDOWN)
         || (kind == SKIN_SLIDER && m > WM_USER) && !matches!(m, 0x419 | 0x41A) {
         let _ = InvalidateRect(Some(h), None, false);
     }
@@ -3318,17 +3928,17 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
     match kind {
         SKIN_COMBO => {
             let line = if focus { p.accent } else { p.border };
-            round_box(dc, rc, Some(if on { p.surface } else { p.bg }), Some(line), sc(6));
+            round_box(dc, rc, Some(if on { p.surface } else { p.bg }), Some(line), sc(8));
             let i = SendMessageW(h, CB_GETCURSEL, None, None).0;
             if i >= 0 && GetWindowLongW(h, GWL_STYLE) & 3 == 3 {
                 let n = SendMessageW(h, CB_GETLBTEXTLEN, Some(WPARAM(i as usize)), None).0.max(0) as usize;
                 let mut b = vec![0u16; n + 1];
                 SendMessageW(h, CB_GETLBTEXT, Some(WPARAM(i as usize)), Some(LPARAM(b.as_mut_ptr() as isize)));
-                let s = fit(dc, &String::from_utf16_lossy(&b[..n]), rc.right - sc(32));
-                draw_text(dc, sc(8), mid(&s), &s, ink);
+                let s = fit(dc, &String::from_utf16_lossy(&b[..n]), rc.right - sc(38));
+                draw_text(dc, sc(11), mid(&s), &s, ink);
             }
             // the arrow
-            let (ax, ay, k) = (rc.right - sc(13), rc.bottom / 2 + sc(2), sc(4));
+            let (ax, ay, k) = (rc.right - sc(17), rc.bottom / 2 + sc(2), sc(4));
             let pen = CreatePen(PS_SOLID, sc(1).max(1), p.muted);
             let op = SelectObject(dc, HGDIOBJ(pen.0));
             let _ = MoveToEx(dc, ax - k, ay - k, None);
@@ -3361,23 +3971,57 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
             }
         }
         SKIN_PUSH => {
-            let primary = GetDlgCtrlID(h) as isize == ID_CONNECT;
+            let id = GetDlgCtrlID(h) as isize;
+            let drawer = drawer_open();
             let down = SendMessageW(h, BM_GETSTATE, None, None).0 & 4 != 0;
-            let fill = if primary { if down { p.accent_hover } else { p.accent } } else if down { p.pill } else { p.surface };
-            let line = if focus { p.sel_border } else if primary { fill } else { p.border };
-            round_box(dc, rc, Some(fill), Some(line), sc(8));
-            let s = window_text(h);
-            draw_text(dc, (rc.right - text_sz(dc, &s).cx) / 2, mid(&s), &s, if primary { white } else { ink });
+            let tab = (ID_TAB0..ID_TAB0 + 4).contains(&id);
+            let choice = is_box(GetParent(h).unwrap_or_default());
+            let red = if choice { id == CHOICE_MAIN || id == 1 } else { matches!(id, ID_CONNECT | ID_SAVEBTN) } || tab && FORM_TAB.with(|t| t.get()) as isize == id - ID_TAB0;
+            let tint = (ID_DEPTH0..ID_DEPTH0 + 4).contains(&id) && csel(ST.with(|s| s.borrow().main), ID_COLOR) as isize == id - ID_DEPTH0;
+            let (fill, line, ink) = if red { let c = if down { p.accent_hover } else { p.accent }; (c, c, white) }
+                else if tint { (p.sel_bg, p.accent, p.nav_active_text) }
+                else if tab && !drawer { (p.surface, p.surface, p.muted) }
+                else { (if down { p.pill } else { p.surface }, p.border, ink) };
+            round_box(dc, rc, Some(fill), Some(if focus && !(choice && red) { if red { p.text } else { p.accent } } else { line }), sc(8));
+            // an icon in front of the text
+            let icon = match id {
+                ID_CONNECT | ID_SAVEGO => "\u{E768}",
+                ID_LOGDIR => "\u{E8A5}",
+                _ if choice && window_text(h) == OPEN_LOG => "\u{E8A5}",
+                _ if tab && !drawer => TAB_ICONS[(id - ID_TAB0) as usize],
+                _ => "",
+            };
+            let mut s = window_text(h);
+            if tab && drawer && s.starts_with("Local ") { s = s[6..].to_string(); }
+            let small = tab || (ID_DEPTH0..ID_DEPTH0 + 4).contains(&id);
+            SelectObject(dc, HGDIOBJ(if id == ID_CLOSEX { ui_font(12, 400, "Segoe MDL2 Assets") } else { ui_font(if small { 12 } else { 13 }, 600, "Segoe UI") }.0));
+            let sz = text_sz(dc, &s);
+            let iw = if icon.is_empty() { 0 } else { sc(20) };
+            let x = (rc.right - sz.cx - iw) / 2;
+            draw_text(dc, x + iw, (rc.bottom - sz.cy) / 2, &s, ink);
+            if iw > 0 {
+                SelectObject(dc, HGDIOBJ(ui_font(13, 400, "Segoe MDL2 Assets").0));
+                draw_text(dc, x, (rc.bottom - text_sz(dc, icon).cy) / 2, icon, ink);
+            }
         }
-        SKIN_TAB => {
-            let cur = SendMessageW(h, TCM_GETCURSEL, None, None).0;
-            for (i, s) in TAB_NAMES.iter().enumerate() {
-                let mut r = RECT::default();
-                SendMessageW(h, TCM_GETITEMRECT, Some(WPARAM(i)), Some(LPARAM(&mut r as *mut RECT as isize)));
-                let sel = i as isize == cur;
-                if sel { round_box(dc, r, Some(p.accent), Some(if focus { p.text } else { p.accent }), sc(8)); }
-                let sz = text_sz(dc, s);
-                draw_text(dc, (r.left + r.right - sz.cx) / 2, (r.top + r.bottom - sz.cy) / 2, s, if sel { white } else { p.muted });
+        SKIN_SWITCH => {
+            let checked = SendMessageW(h, BM_GETCHECK, None, None).0 == 1;
+            round_box(dc, rc, Some(p.surface), Some(if focus { p.accent } else { p.border }), sc(10));
+            // the switch: a rounded track with a white knob
+            let (tw, th) = (sc(38), sc(20));
+            let (x, y) = (rc.right - sc(14) - tw, (rc.bottom - th) / 2);
+            round_box(dc, RECT { left: x, top: y, right: x + tw, bottom: y + th }, Some(if checked { p.accent } else { p.track }), None, th);
+            let k = if checked { x + tw - th + sc(2) } else { x + sc(2) };
+            round_box(dc, RECT { left: k, top: y + sc(2), right: k + th - sc(3), bottom: y + th - sc(1) }, Some(white), None, th);
+            let id = GetDlgCtrlID(h) as isize;
+            let (name, about) = SWITCHES.iter().find(|s| s.0 == id).map_or(("", ""), |s| (s.1, s.2));
+            let big = rc.bottom > sc(50); // the drawer has no room for the explanation
+            SelectObject(dc, HGDIOBJ(ui_font(13, if big { 600 } else { 400 }, "Segoe UI").0));
+            let name = fit(dc, name, x - sc(22));
+            draw_text(dc, sc(14), if big { sc(11) } else { mid(&name) }, &name, p.text);
+            if big {
+                SelectObject(dc, HGDIOBJ(ui_font(12, 400, "Segoe UI").0));
+                draw_text(dc, sc(14), sc(32), &fit(dc, about, x - sc(22)), p.muted);
             }
         }
         SKIN_SLIDER => {
@@ -3394,6 +4038,11 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
     }
 }
 
+// the scroll bars follow the theme (Windows 10 1809+ and 11; older versions keep the light ones)
+unsafe fn theme_scrollbars(h: HWND) {
+    let name = if DARK.with(|d| d.get()) { w!("DarkMode_Explorer") } else { w!("Explorer") };
+    for c in [host_win(), ctl(h, ID_LIST)] { let _ = SetWindowTheme(c, name, PCWSTR::null()); }
+}
 // the title bar follows the theme (Windows 10 1809+ and 11)
 unsafe fn set_dark_titlebar(h: HWND) {
     let v: i32 = if DARK.with(|d| d.get()) { 1 } else { 0 };
@@ -3405,7 +4054,9 @@ unsafe fn toggle_theme(h: HWND) {
     let dark = !DARK.with(|d| d.get());
     DARK.with(|d| d.set(dark));
     set_text(h, ID_THEME, if dark { "Switch to Light Mode" } else { "Switch to Dark Mode" });
+    set_csel(h, ID_THEMESEL, dark as i32);
     set_dark_titlebar(h);
+    theme_scrollbars(h);
     persist(h);
     repaint_tree(h);
 }
@@ -3417,16 +4068,41 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 // columns, card width and card height for a client width (in pixels)
 fn tile_geom(w: i32) -> (usize, i32, i32) {
     let gap = sc(8);
-    let min = sc(280);
+    let gateways = cur_view() == 4;
+    let min = sc(if gateways { 344 } else { 280 });
     let cols = ((w - gap) / (min + gap)).max(1);
     let tw = ((w - gap * (cols + 1)) / cols).max(1);
-    (cols as usize, tw, sc(112))
+    (cols as usize, tw, sc(if gateways { 106 } else { 112 }))
+}
+// the credentials are a table: a header, then one row each
+const TABLE_HEAD: i32 = 42;
+const TABLE_ROW: i32 = 46;
+// the Edit and Delete buttons of a saved item: `right` and `mid` are the right end and the middle of the pair
+fn pair_rects(right: i32, mid: i32) -> [RECT; 2] {
+    let (k, top) = (sc(28), mid - sc(14));
+    let at = |x: i32| RECT { left: x, top, right: x + k, bottom: top + k };
+    [at(right - 2 * k - sc(5)), at(right - k)]
+}
+// the height of everything in the grid
+fn list_height(w: i32, n: usize) -> i32 {
+    let gap = sc(8);
+    if cur_view() == 3 { return 2 * gap + sc(TABLE_HEAD) + n as i32 * sc(TABLE_ROW); }
+    let (cols, _, th) = tile_geom(w);
+    gap + n.div_ceil(cols) as i32 * (th + gap)
 }
 
-// which card is under (x, y), and where: 0 body, 1 star, 2 "..." button, 3-6 the quick actions in the footer
+// which card is under (x, y), and where: 0 body, 1 star, 2 "..." button, 3-6 the quick actions in the footer.
+// Saved credentials and gateways only have 5 (edit) and 6 (delete)
 fn tile_hit(w: i32, x: i32, y: i32, scroll: i32, n: usize) -> Option<(usize, u8)> {
-    let (cols, tw, th) = tile_geom(w);
     let gap = sc(8);
+    let pair = |right: i32, mid: i32, x: i32, y: i32| pair_rects(right, mid).iter().position(|b| x >= b.left && x < b.right && y >= b.top && y < b.bottom).map_or(0, |k| 5 + k as u8);
+    if cur_view() == 3 {
+        let yy = y + scroll - gap - sc(TABLE_HEAD);
+        if x < gap || x >= w - gap || yy < 0 { return None; }
+        let i = (yy / sc(TABLE_ROW)) as usize;
+        return (i < n).then(|| (i, pair(w - gap - sc(16), sc(TABLE_ROW) / 2, x, yy - i as i32 * sc(TABLE_ROW))));
+    }
+    let (cols, tw, th) = tile_geom(w);
     let (xx, yy) = (x - gap, y + scroll - gap);
     if xx < 0 || yy < 0 { return None; }
     let (step_x, step_y) = (tw + gap, th + gap);
@@ -3436,6 +4112,7 @@ fn tile_hit(w: i32, x: i32, y: i32, scroll: i32, n: usize) -> Option<(usize, u8)
     if i >= n { return None; }
     let (lx, ly) = (xx - col as i32 * step_x, yy - row as i32 * step_y);
     if lx >= tw || ly >= th { return None; }
+    if cur_view() == 4 { return Some((i, pair(tw - sc(16), sc(28), lx, ly))); }
     let pad = sc(14);
     let zone = if ly < sc(30) {
         if lx >= tw - sc(26) { 2 } else if lx >= tw - sc(56) { 1 } else { 0 }
@@ -3509,6 +4186,7 @@ unsafe fn draw_tiles(dc: HDC, w: i32, hgt: i32) {
     fill_col(dc, rc, p.bg);
     let (items, sel, scroll, hover) = TILES.with(|t| { let t = t.borrow(); (t.items.clone(), t.sel.clone(), t.scroll, t.hover) });
     SetBkMode(dc, TRANSPARENT);
+    if cur_view() >= 3 { draw_saved(dc, w, hgt, &items, &sel, scroll, hover); return; }
     let f_title = ui_font(14, 600, "Segoe UI");
     let f_mono = ui_font(12, 400, "Consolas");
     let f_small = ui_font(11, 400, "Segoe UI");
@@ -3568,24 +4246,111 @@ unsafe fn draw_tiles(dc: HDC, w: i32, hgt: i32) {
         SelectObject(dc, HGDIOBJ(f_small.0));
         draw_text(dc, x + pad, fy + sc(9), &t.when, p.subtle);
         if hov {
-            // devices: connect, edit, duplicate, delete; saved credentials and gateways: edit and delete (the last two)
+            // connect, edit, duplicate, delete
             let start = x + tw - pad - sc(108);
             let top = y + th - sc(30);
             for slot in 0..4 {
-                if !t.heart && slot < 2 { continue; }
-                let (g, fg, bg) = match (t.heart, slot) {
-                    (true, 0) => ("\u{E768}", white, Some(p.accent)),
-                    (true, 1) | (false, 2) => ("\u{E70F}", p.muted, Some(p.surface)),
-                    (true, 2) => ("\u{E8C8}", p.muted, Some(p.surface)),
+                let (g, fg, bg) = match slot {
+                    0 => ("\u{E768}", white, Some(p.accent)),
+                    1 => ("\u{E70F}", p.muted, Some(p.surface)),
+                    2 => ("\u{E8C8}", p.muted, Some(p.surface)),
                     _ => ("\u{E74D}", rose, Some(p.surface)),
                 };
                 let b = RECT { left: start + slot * sc(28), top, right: start + slot * sc(28) + sc(24), bottom: top + sc(24) };
-                round_box(dc, b, bg, if slot == 0 && t.heart { None } else { Some(p.border) }, sc(6));
+                round_box(dc, b, bg, if slot == 0 { None } else { Some(p.border) }, sc(6));
                 SelectObject(dc, HGDIOBJ(f_action.0));
                 let gs = text_sz(dc, g);
                 draw_text(dc, b.left + (sc(24) - gs.cx) / 2, b.top + (sc(24) - gs.cy) / 2, g, fg);
             }
         }
+    }
+}
+
+// the saved credentials as a table, the saved gateways as cards; both show their Edit and Delete buttons all the time
+unsafe fn draw_saved(dc: HDC, w: i32, hgt: i32, items: &[Tile], sel: &[usize], scroll: i32, hover: Option<usize>) {
+    let p = pal();
+    let table = cur_view() == 3;
+    let (gap, pad) = (sc(8), sc(16));
+    let (f_title, f_mono) = (ui_font(14, 600, "Segoe UI"), ui_font(13, 400, "Consolas"));
+    let (f_text, f_small, f_icon) = (ui_font(13, 400, "Segoe UI"), ui_font(12, 400, "Segoe UI"), ui_font(13, 400, "Segoe MDL2 Assets"));
+    // text with its middle at `mid`
+    let put = |f: HFONT, x: i32, mid: i32, s: &str, max: i32, c: COLORREF| {
+        SelectObject(dc, HGDIOBJ(f.0));
+        let s = fit(dc, s, max);
+        draw_text(dc, x, mid - text_sz(dc, &s).cy / 2, &s, c);
+    };
+    let wide = |f: HFONT, s: &str| { SelectObject(dc, HGDIOBJ(f.0)); text_sz(dc, s).cx };
+    let buttons = |right: i32, mid: i32| for (b, g) in pair_rects(right, mid).into_iter().zip(["\u{E70F}", "\u{E74D}"]) {
+        round_box(dc, b, Some(p.surface), Some(p.border), sc(10));
+        put(f_icon, b.left + (b.right - b.left - wide(f_icon, g)) / 2, (b.top + b.bottom) / 2, g, sc(28), p.text);
+    };
+    if items.is_empty() {
+        put(f_text, gap, gap + sc(12), if table { "No saved credentials yet" } else { "No saved gateways yet" }, w, p.muted);
+        return;
+    }
+    if table {
+        let (left, right, top) = (gap, w - gap, gap - scroll);
+        let tw = right - left;
+        let (hh, rh) = (sc(TABLE_HEAD), sc(TABLE_ROW));
+        let whole = RECT { left, top, right, bottom: top + hh + items.len() as i32 * rh };
+        round_box(dc, whole, Some(p.surface), None, sc(16));
+        // where the columns start
+        let col = [left + pad, left + tw * 27 / 100, left + tw * 53 / 100, left + tw * 69 / 100];
+        let act = right - pad;
+        let f_head = ui_font(13, 600, "Segoe UI");
+        for (x, t) in col.into_iter().zip(["Friendly Name", "User Account", "Password", "Modified"]) { put(f_head, x, top + hh / 2, t, tw, p.text); }
+        put(f_head, act - wide(f_head, "Actions"), top + hh / 2, "Actions", tw, p.text);
+        for (i, t) in items.iter().enumerate() {
+            let y = top + hh + i as i32 * rh;
+            if y + rh < 0 || y > hgt { continue; }
+            let mid = y + rh / 2;
+            if sel.contains(&i) {
+                // inside the rounded corners of the last row
+                let row = RECT { left, top: y, right, bottom: y + rh };
+                if i + 1 == items.len() { round_box(dc, row, Some(p.sel_bg), None, sc(16)); fill_col(dc, RECT { bottom: y + rh / 2, ..row }, p.sel_bg); }
+                else { fill_col(dc, row, p.sel_bg); }
+            }
+            fill_col(dc, RECT { left, top: y, right, bottom: y + 1 }, p.border);
+            put(f_title, col[0], mid, &t.title, col[1] - col[0] - sc(10), p.text);
+            put(f_mono, col[1], mid, &t.sub, col[2] - col[1] - sc(10), p.muted);
+            put(f_text, col[2], mid, t.badges.first().map_or("", |b| b), col[3] - col[2] - sc(8), p.muted);
+            // a narrow window has room for the day only
+            let room = act - sc(61 + 8) - col[3];
+            put(f_small, col[3], mid, if wide(f_small, &t.when) > room { t.when.split(' ').next().unwrap_or("") } else { &t.when }, room, p.subtle);
+            buttons(act, mid);
+        }
+        round_box(dc, whole, None, Some(p.border), sc(16));
+        return;
+    }
+    let (cols, tw, th) = tile_geom(w);
+    for (i, t) in items.iter().enumerate() {
+        let x = gap + (i % cols) as i32 * (tw + gap);
+        let y = gap + (i / cols) as i32 * (th + gap) - scroll;
+        if y + th < 0 || y > hgt { continue; }
+        let on = sel.contains(&i);
+        let edge = if on { p.sel_border } else if hover == Some(i) { p.hover_border } else { p.border };
+        round_box(dc, RECT { left: x, top: y, right: x + tw, bottom: y + th }, Some(if on { p.sel_bg } else { p.surface }), Some(edge), sc(16));
+        let ic = RECT { left: x + pad, top: y + sc(14), right: x + pad + sc(36), bottom: y + sc(50) };
+        round_box(dc, ic, Some(p.icon_bg), None, sc(10));
+        let (f_globe, globe) = (ui_font(17, 400, "Segoe MDL2 Assets"), "\u{E774}");
+        put(f_globe, ic.left + (sc(36) - wide(f_globe, globe)) / 2, y + sc(32), globe, sc(36), p.icon_fg);
+        let right = x + tw - pad;
+        let tx = ic.right + sc(12);
+        let room = right - sc(61 + 8) - tx;
+        put(f_title, tx, y + sc(23), &t.title, room, p.text);
+        put(f_mono, tx, y + sc(41), &t.sub, room, p.muted);
+        buttons(right, y + sc(28));
+        fill_col(dc, RECT { left: x + pad, top: y + sc(64), right, bottom: y + sc(64) + 1 }, p.border);
+        // the footer: how it signs in on the left, when it is used and the date on the right
+        let mid = y + sc(85);
+        let how = t.badges.first().map_or("", |b| b);
+        let used = |date: &str| format!("{}  \u{B7}  {date}", t.badges.get(1).map_or("", |b| b));
+        // no room for everything: the day without the time
+        let mut when = used(&t.when);
+        if wide(f_text, how) + wide(f_small, &when) + sc(12) > tw - 2 * pad { when = used(t.when.split(' ').next().unwrap_or("")); }
+        let ww = wide(f_small, &when);
+        put(f_small, right - ww, mid, &when, tw, p.subtle);
+        put(f_text, x + pad, mid, how, right - ww - sc(12) - x - pad, p.muted);
     }
 }
 
@@ -3596,10 +4361,7 @@ unsafe fn set_tile_scroll(hwnd: HWND, want: i32) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let (w, hgt) = (rc.right - rc.left, rc.bottom - rc.top);
-    let (cols, _tw, th) = tile_geom(w);
-    let gap = sc(8);
-    let n = TILES.with(|t| t.borrow().items.len());
-    let content = gap + n.div_ceil(cols) as i32 * (th + gap);
+    let content = list_height(w, TILES.with(|t| t.borrow().items.len()));
     let s = want.clamp(0, (content - hgt).max(0));
     TILES.with(|t| t.borrow_mut().scroll = s);
     let si = SCROLLINFO {
@@ -3767,17 +4529,19 @@ unsafe fn create_list_controls(h: HWND) {
     for (k, (id, text)) in [(ID_VIEW_CONNECT, "Quick Connect"), (ID_VIEW_FAV, "Favorites"), (ID_VIEW_DEV, "Devices"), (ID_VIEW_CRED, "Credentials"), (ID_VIEW_GW, "Gateways")].into_iter().enumerate() {
         mk(h, "BUTTON", text, t | 0x0B, 8, 72 + 40 * k as i32, 204, 36, id);
     }
+    mk(h, "BUTTON", "Settings", t | 0x0B, 8, 520, 204, 36, ID_VIEW_SET);
     mk(h, "BUTTON", "Switch to Dark Mode", t | 0x0B, 8, 560, 204, 32, ID_THEME);
     // heading and subtitle (the Quick Connect heading too)
     mk(h, "STATIC", "Quick Connect", 0, 244, 64, 472, 28, ID_HEAD);
     SendMessageW(ctl(h, ID_HEAD), WM_SETFONT, Some(WPARAM(ui_font(20, 600, "Segoe UI").0 as usize)), Some(LPARAM(1)));
-    mk(h, "STATIC", "", 0, 244, 94, 472, 18, ID_SUB);
+    mk(h, "STATIC", "", 0x4000, 244, 94, 472, 18, ID_SUB); // SS_ENDELLIPSIS
     // toolbar: search (with a hint), sort, and Add Device
-    mk(h, "EDIT", "", t | WS_BORDER.0, 244, 120, 182, 28, ID_SEARCH);
+    mk(h, "Edit", "", t | 0x80, 244, 120, 182, 18, ID_SEARCH); // its frame is painted by the main window
     let cue = wide("Search devices...");
     SendMessageW(ctl(h, ID_SEARCH), 0x1501, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize))); // EM_SETCUEBANNER
     let c = mk(h, "COMBOBOX", "", 3 | WS_VSCROLL.0 | t, 500, 120, 150, 120, ID_SORT);
     let sel = ST.with(|s| match s.borrow().sort_by { SortBy::Name => 0, SortBy::Time => 1 });
+    SendMessageW(c, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(sc(24) as isize)));
     combo_fill(c, &["Sort: Name", "Sort: Last Connected"], sel);
     mk(h, "BUTTON", "Add Device", t | 0x0B, 600, 120, 124, 28, ID_DEV_FAV);
     // the card grid
@@ -3818,19 +4582,32 @@ unsafe fn layout_main(h: HWND) {
     place(ID_BRAND, sc(48), sc(10), sc(200), sc(24));
     place(ID_LINK, cw - sc(220), sc(12), sc(196), sc(20));
     // sidebar bottom: the theme switch
-    place(ID_THEME, sc(8), ch - sc(48), sc(204), sc(32));
+    place(ID_VIEW_SET, sc(8), ch - sc(88), sc(204), sc(36));
+    place(ID_THEME, sc(8), ch - sc(48), sc(204), sc(36));
     set_text(h, ID_THEME, if DARK.with(|d| d.get()) { "Switch to Light Mode" } else { "Switch to Dark Mode" });
-    // heading and subtitle
-    place(ID_HEAD, cx, sc(64), cwid, sc(28));
-    place(ID_SUB, cx, sc(94), cwid, sc(18));
-    // toolbar: search on the left; sort and Add Device on the right
-    let add_w = sc(124);
-    let sort_w = sc(150);
-    place(ID_DEV_FAV, right - add_w, sc(120), add_w, sc(28));
-    place(ID_SORT, right - add_w - sc(8) - sort_w, sc(120), sort_w, sc(120));
-    place(ID_SEARCH, cx, sc(120), (cwid - add_w - sort_w - sc(16)).max(sc(120)), sc(28));
+    // toolbar: search, sort and Add Device. They sit beside the heading; in a narrow window, under it
+    let sorted = matches!(cur_view(), 1 | 2);
+    let form = matches!(cur_view(), 0 | 5);
+    let (add_w, sort_w) = (sc(124), if sorted { sc(164) } else { 0 });
+    let saved = matches!(cur_view(), 3 | 4); // no search, no sorting
+    let side = saved || cwid >= sc(700);
+    let ty = if side { sc(74) } else { sc(120) };
+    let find_w = if side { sc(210) } else { (cwid - add_w - sort_w - sc(16)).max(sc(120)) };
+    let find_x = right - add_w - sc(8) - if sorted { sort_w + sc(8) } else { 0 } - find_w;
+    place(ID_DEV_FAV, right - add_w, ty, add_w, sc(30));
+    place(ID_SORT, right - add_w - sc(8) - sort_w, ty, sort_w, sc(120));
+    place(ID_SEARCH, find_x + sc(32), ty + sc(6), find_w - sc(42), sc(18));
+    let head_w = if saved { right - add_w - cx - sc(12) } else if side && !form { find_x - cx - sc(12) } else { cwid };
+    place(ID_HEAD, cx, sc(64), head_w, sc(28));
+    place(ID_SUB, cx, sc(94), head_w, sc(18));
     // the card grid fills the space down to the batch bar
-    place(ID_LIST, cx, sc(156), cwid, ch - sc(156) - sc(64));
+    let top = if side { sc(120) } else { sc(158) };
+    // 8 wider on both sides, so that the cards line up with the heading and the Add button
+    place(ID_LIST, cx - sc(8), top, cwid + sc(16), ch - top - sc(if saved { 28 } else { 64 }));
+    // the form of Quick Connect and Settings, or the drawer
+    if drawer_open() { place_drawer(h); }
+    else { let _ = MoveWindow(host_win(), sc(SIDE_W) + 1, sc(120), cw - sc(SIDE_W) - 1, ch - sc(120) - sc(26), false); }
+    layout_form(h);
     // the batch bar and the single-device buttons sit centred under the grid
     let mid = cx + cwid / 2;
     let row = ch - sc(56);
@@ -3844,82 +4621,74 @@ unsafe fn layout_main(h: HWND) {
     repaint_tree(h); // moved controls leave their old places drawn: clear them
 }
 
-// switch between the form (0) and the lists (1 favorites, 2 devices, 3 credentials, 4 gateways)
+// the form changes hands: nothing is placed or painted until it has its new contents
+unsafe fn quiet(work: impl FnOnce()) {
+    let before = LENT.with(|l| l.replace(true));
+    work();
+    LENT.with(|l| l.set(before));
+}
+
+// opens a view: 0 Quick Connect, 1 favorites, 2 devices, 3 credentials, 4 gateways, 5 settings
 unsafe fn set_view(h: HWND, v: u8) {
-    // leaving Edit Device or Add Device: Quick Connect gets back what was on it
     EDIT_IDX.with(|e| e.set(None));
-    if FORM_PAGE.with(|f| f.replace(PAGE_QUICK)) != PAGE_QUICK {
-        clear_form(h);
-        if let Some(d) = QUICK_KEEP.with(|k| k.borrow_mut().take()) { apply_device(h, &d); }
+    // leaving the drawer or the Settings page: Quick Connect gets back what was on it
+    let page = FORM_PAGE.with(|f| f.get());
+    if page != PAGE_QUICK {
+        if page == PAGE_SET { ST.with(|s| s.borrow_mut().defui = ui_string(h)); cfg_save(); }
+        else { hide_drawer(h); }
+        FORM_PAGE.with(|f| f.set(PAGE_QUICK));
+        quiet(|| {
+            clear_form(h);
+            if let Some(d) = QUICK_KEEP.with(|k| k.borrow_mut().take()) { apply_device(h, &d); }
+        });
         set_status(h, "");
     }
+    if v == 5 {
+        let keep = form_device(h);
+        QUICK_KEEP.with(|k| *k.borrow_mut() = Some(keep));
+        FORM_PAGE.with(|f| f.set(PAGE_SET));
+        quiet(|| clear_form(h));
+    }
+    FORM_SCROLL.with(|s| s.set(0));
     apply_view(h, v);
 }
 
-// open the connection form as Edit Device or Add Device; the list it came from stays marked in the sidebar
+// the form becomes Edit Device or Add Device; the caller fills it and then calls show_drawer
 unsafe fn open_form(h: HWND, page: u8, edit: Option<usize>) {
-    let back = cur_view();
+    if !matches!(cur_view(), 1 | 2) { set_view(h, 2); }
     if FORM_PAGE.with(|f| f.get()) == PAGE_QUICK {
-        EDIT_BACK.with(|e| e.set(if back == 1 { 1 } else { 2 }));
-        let user = form_cred(h).map(|c| c.user).unwrap_or_default();
-        let keep = Device {
-            name: text(h, ID_SERVER), user, friendly: text(h, ID_FRIENDLY), ui: ui_string(h),
-            cred: FORM_CRED.with(|c| c.get()), gwid: FORM_GW.with(|c| c.get()),
-            cri: inline_cred_string(h), gwi: inline_gw_string(h), ..Default::default()
-        };
+        let keep = form_device(h);
         QUICK_KEEP.with(|k| *k.borrow_mut() = Some(keep));
     }
-    FORM_PAGE.with(|f| f.set(page));
-    EDIT_IDX.with(|e| e.set(edit));
-    let _ = SendMessageW(ctl(h, ID_TAB), TCM_SETCURSEL, Some(WPARAM(0)), None);
+    EDIT_BACK.with(|e| e.set(cur_view()));
     set_status(h, "");
-    apply_view(h, 0);
-}
-
-// the sidebar item to mark: the open view, or the list that Edit or Add was opened from
-fn nav_view() -> u8 {
-    if FORM_PAGE.with(|f| f.get()) != PAGE_QUICK { EDIT_BACK.with(|e| e.get()) } else { ST.with(|s| s.borrow().view) }
+    FORM_PAGE.with(|f| f.set(page));
+    FORM_TAB.with(|t| t.set(0));
+    EDIT_IDX.with(|e| e.set(edit));
 }
 
 unsafe fn apply_view(h: HWND, v: u8) {
-    ST.with(|s| s.borrow_mut().view = v);
-    let list_mode = v != 0;
-    for id in [ID_TAB] { let _ = ShowWindow(ctl(h, id), if list_mode { SW_HIDE } else { SW_SHOW }); }
-    if list_mode {
-        let panels = ST.with(|s| s.borrow().panels.clone());
-        for p in panels { let _ = ShowWindow(p, SW_HIDE); }
-    } else {
-        let n = SendMessageW(ctl(h, ID_TAB), TCM_GETCURSEL, None, None).0;
-        show_page(h, n.max(0) as usize);
-    }
-    for id in LIST_UI { let _ = ShowWindow(ctl(h, id), if list_mode { SW_SHOW } else { SW_HIDE }); }
-    // the open view's button is off; while editing or adding, every button works, so the list can be reopened
-    let form_page = FORM_PAGE.with(|f| f.get());
-    for (id, which) in [(ID_VIEW_CONNECT, 0u8), (ID_VIEW_FAV, 1u8), (ID_VIEW_DEV, 2), (ID_VIEW_CRED, 3), (ID_VIEW_GW, 4)] {
-        let _ = EnableWindow(ctl(h, id), form_page != PAGE_QUICK || which != v);
-        let _ = InvalidateRect(Some(ctl(h, id)), None, false);
-    }
-    // an edited or added device is stored with Save
-    let _ = ShowWindow(ctl(h, ID_SAVECONN), if form_page == PAGE_QUICK { SW_SHOW } else { SW_HIDE });
-    form_buttons(h);
-    // Connect button is for the connection form only; the device lists connect by double-click, Enter or the menu
-    let _ = ShowWindow(ctl(h, ID_CONNECT), if v == 0 { SW_SHOW } else { SW_HIDE });
+    let from = ST.with(|s| std::mem::replace(&mut s.borrow_mut().view, v));
+    if from != v { TILES.with(|t| { let mut t = t.borrow_mut(); t.sel.clear(); t.anchor = None; t.hover = None; t.scroll = 0; }); }
+    let form = matches!(v, 0 | 5);
+    for id in LIST_UI { let _ = ShowWindow(ctl(h, id), if form { SW_HIDE } else { SW_SHOW }); }
+    for (i, id) in NAV.into_iter().enumerate() { let _ = EnableWindow(ctl(h, id), i != v as usize); } // the open view's button is off
     refresh_list(h);
+    let _ = ShowWindow(host_win(), if form { SW_SHOW } else { SW_HIDE });
+    layout_main(h);
 }
 
 // fill the tile grid for the current view, applying the search box
 unsafe fn refresh_list(h: HWND) {
     let view = cur_view();
-    let q = text(h, ID_SEARCH).trim().to_lowercase();
-    let editing = EDIT_IDX.with(|e| e.get()).and_then(|i| ST.with(|s| s.borrow().devices.get(i).map(device_title)));
-    let edit_hint = editing.map(|t| format!("Change the saved settings of {t}, then click Save.")).unwrap_or_default();
+    // the search box is only on the device pages
+    let q = if matches!(view, 3 | 4) { String::new() } else { text(h, ID_SEARCH).trim().to_lowercase() };
     let (heading, hint) = match view {
-        0 if FORM_PAGE.with(|f| f.get()) == PAGE_EDIT => ("Edit Device", edit_hint.as_str()),
-        0 if FORM_PAGE.with(|f| f.get()) == PAGE_ADD => ("Add Device", "Enter the computer and its settings, then click Save."),
-        0 => ("Quick Connect", "Connect now, or set the display and redirection options below."),
+        0 => ("Quick Connect", "Start a session now without saving it, or change the display and redirection options below."),
+        5 => ("Settings", "Defaults for new devices. Saved devices and Quick Connect keep their own settings."),
         1 => ("Favorite Devices", ""),
-        3 => ("Saved Credentials", "Passwords are protected with Windows DPAPI encryption in config.txt"),
-        4 => ("RD Gateways", "Reusable Remote Desktop Gateway profiles and logon methods"),
+        3 => ("Saved Credentials", "Passwords are encrypted by Windows for your account"),
+        4 => ("RD Gateways", "Gateway servers and logon methods your devices can share"),
         _ => ("Saved Devices", ""),
     };
     set_text(h, ID_HEAD, heading);
@@ -3929,9 +4698,12 @@ unsafe fn refresh_list(h: HWND) {
             3 => s.creds.iter().enumerate().map(|(i, c)| (i, Tile {
                 title: c.name.clone(),
                 sub: if c.user.is_empty() { "No user".to_string() } else { c.user.clone() },
-                fav: false, heart: false, when: modified_text(c.mtime), badges: Vec::new() })).collect(),
+                fav: false, heart: false, when: date_text(c.mtime), badges: vec![if c.pass.is_empty() { "Not saved".into() } else { "\u{2022}".repeat(8) }] })).collect(),
             4 => s.gws.iter().enumerate().map(|(i, g)| (i, Tile {
-                title: g.name.clone(), sub: g.host.clone(), fav: false, heart: false, when: modified_text(g.mtime), badges: Vec::new() })).collect(),
+                title: g.name.clone(), sub: g.host.clone(), fav: false, heart: false, when: date_text(g.mtime),
+                badges: vec![if g.logon == 4 { "Saved credential" } else { GW_LOGON[g.logon.clamp(0, 5) as usize] }.into(),
+                    // with an access token the gateway is always used
+                    if g.bypass && g.logon != 3 { "Bypass for local" } else { "Always use" }.into()] })).collect(),
             _ => shown_devices(&s, view).into_iter().map(|i| {
                 let d = &s.devices[i];
                 (i, Tile {
@@ -3953,7 +4725,7 @@ unsafe fn refresh_list(h: HWND) {
         if t.anchor.is_some_and(|a| a >= n) { t.anchor = None; }
     });
     let n = TILES.with(|t| t.borrow().items.len());
-    let sub = if view == 0 || view >= 3 { hint.to_string() } else { format!("{n} {} · Click a card to select for batch actions", if n == 1 { "connection" } else { "connections" }) };
+    let sub = if !matches!(view, 1 | 2) { hint.to_string() } else { format!("{n} {}", if n == 1 { "connection" } else { "connections" }) };
     set_text(h, ID_SUB, &sub);
     let tiles = ctl(h, ID_LIST);
     let scroll = TILES.with(|t| t.borrow().scroll);
@@ -3970,9 +4742,8 @@ unsafe fn selected_rows(_h: HWND) -> Vec<usize> {
 // one selection: the single-device buttons; two or more: the batch bar with the count
 unsafe fn update_selection_ui(h: HWND) {
     let view = cur_view();
-    let list_mode = view != 0;
+    let list_mode = matches!(view, 1..=4);
     let devices = view == 1 || view == 2;
-    let saved = view >= 3;
     let n = if list_mode { selected_rows(h).len() } else { 0 };
     let dev_single = devices && n < 2;
     let multi = devices && n >= 2;
@@ -3980,8 +4751,10 @@ unsafe fn update_selection_ui(h: HWND) {
     // New / Add is always there in the device and saved lists (not while several are selected)
     show(ID_DEV_FAV, list_mode);
     set_text(h, ID_DEV_FAV, match view { 3 => "Add Credential", 4 => "Add Gateway", _ => "Add Device" });
-    show(ID_DEV_EDIT, dev_single || saved);
-    show(ID_DEV_DEL, dev_single || saved);
+    // saved credentials and gateways have these two on every row or card
+    show(ID_DEV_EDIT, dev_single);
+    show(ID_DEV_DEL, dev_single);
+    show(ID_SEARCH, devices);
     for id in BATCH_IDS { show(id, multi); }
     show(ID_SORT, devices);
     if multi {
@@ -4118,7 +4891,7 @@ unsafe fn refresh_form_combos(h: HWND) {
     let kid = FORM_GWCRED.with(|c| c.get());
     let kid = if creds.iter().any(|c| c.id == kid) { kid } else { 0 };
     FORM_GWCRED.with(|c| c.set(kid));
-    let key = format!("{:?}{:?}", creds.iter().map(|c| (c.id, &c.name, &c.user)).collect::<Vec<_>>(), gws.iter().map(|g| (g.id, &g.name)).collect::<Vec<_>>());
+    let key = format!("{}{:?}{:?}", drawer_open(), creds.iter().map(|c| (c.id, &c.name, &c.user)).collect::<Vec<_>>(), gws.iter().map(|g| (g.id, &g.name)).collect::<Vec<_>>());
     thread_local! { static FILLED: RefCell<String> = const { RefCell::new(String::new()) }; }
     if FILLED.with(|f| *f.borrow() == key) {
         let at = |id: u64| creds.iter().position(|c| c.id == id).map(|p| p as i32);
@@ -4127,7 +4900,7 @@ unsafe fn refresh_form_combos(h: HWND) {
         pick(ID_GWSEL, if gid == GW_INLINE { 1 } else { gws.iter().position(|g| g.id == gid).map_or(0, |p| p as i32 + 2) });
         pick(ID_GWCRED, at(kid).map_or(0, |p| p + 1));
         sync_gw(h);
-        general_layout(h);
+        layout_form(h);
         return;
     }
     FILLED.with(|f| *f.borrow_mut() = key);
@@ -4142,7 +4915,7 @@ unsafe fn refresh_form_combos(h: HWND) {
     combo_fill(ctl(h, ID_USER), &crefs, cs);
 
     // None, then the gateway typed on the form, then the saved gateways, then Add new
-    let mut gitems = vec!["None".to_string(), "Use these gateway config".to_string()];
+    let mut gitems = vec![if drawer_open() { "No gateway" } else { "Do not use" }.to_string(), "Use these settings".to_string()];
     gitems.extend(gws.iter().map(|g| g.name.clone()));
     gitems.push("Add new gateway...".to_string());
     let grefs: Vec<&str> = gitems.iter().map(|s| s.as_str()).collect();
@@ -4157,7 +4930,7 @@ unsafe fn refresh_form_combos(h: HWND) {
     SendMessageW(ctl(h, ID_GWCRED), CB_RESETCONTENT, None, None);
     combo_fill(ctl(h, ID_GWCRED), &krefs, ks);
     sync_gw(h);
-    general_layout(h);
+    layout_form(h);
 }
 // the gateway chosen on the form becomes the gateway for the next connection
 unsafe fn sync_gw(h: HWND) {
@@ -4237,7 +5010,7 @@ unsafe fn combo_cred_changed(h: HWND) {
         _ => ST.with(|s| s.borrow().creds.get(i as usize - 2).map_or(0, |c| c.id)),
     };
     FORM_CRED.with(|c| c.set(id));
-    general_layout(h);
+    layout_form(h);
 }
 unsafe fn combo_gw_changed(h: HWND) {
     let i = csel(h, ID_GWSEL);
@@ -4265,25 +5038,36 @@ unsafe fn combo_gw_changed(h: HWND) {
     if id == GW_INLINE && FORM_GW.with(|c| c.get()) != GW_INLINE { set_check(h, ID_GWBYPASS, false); }
     FORM_GW.with(|c| c.set(id));
     sync_gw(h);
-    general_layout(h);
+    layout_form(h);
 }
 
 
 // the Save button: stores the connection as a device (the one being edited, or a new one)
-unsafe fn save_connection(h: HWND) {
+unsafe fn save_connection(h: HWND, go: bool) {
     let server = text(h, ID_SERVER).trim().to_string();
-    if server.is_empty() { set_status(h, "Enter computer name"); return; }
+    if server.is_empty() { set_status(h, "Enter the computer name"); let _ = SetFocus(Some(ctl(h, ID_SERVER))); return; }
     if let Some(m) = bad_name("computer", &server) { set_error(h, &m); return; }
     let (t0, d0) = (std::time::Instant::now(), DPAPI_MS.with(|m| m.get()));
     sync_gw(h);
     let gw = ST.with(|s| s.borrow().gw.clone());
     let user = form_cred(h).map(|c| c.user).unwrap_or_default();
     remember(h, &server, &user, if gw.mode == 1 { gw.host.trim() } else { "" }, true);
-    // back to the list the form came from
-    set_view(h, EDIT_BACK.with(|e| e.get()));
+    let saved = EDIT_IDX.with(|e| e.get()).and_then(|i| ST.with(|s| s.borrow().devices.get(i).cloned()))
+        .or_else(|| ST.with(|s| s.borrow().devices.iter().find(|d| same_device(d, &server, &user)).cloned()));
+    // back to the list the drawer was opened from; a new device from Quick Connect is shown in Devices
+    set_view(h, match EDIT_BACK.with(|e| e.get()) { 1 => 1, _ => 2 });
     let (ms, enc) = (t0.elapsed().as_millis(), DPAPI_MS.with(|m| m.get()) - d0);
     log_line(&format!("saved device {server}, {}{}", gateway_text(&gw), if ms > 500 { format!(" (slow: {ms} ms, of which {enc} ms waiting for Windows encryption)") } else { String::new() }));
     set_status(h, "Device saved");
+    if go { if let Some(d) = saved { connect_device(h, &d); } }
+}
+// Quick Connect: Save as Device opens Add Device with everything typed so far
+unsafe fn quick_save_as(h: HWND) {
+    let d = form_device(h);
+    open_form(h, PAGE_ADD, None);
+    EDIT_BACK.with(|e| e.set(0)); // Cancel goes back to Quick Connect
+    quiet(|| apply_device(h, &d));
+    show_drawer(h, ID_FRIENDLY);
 }
 
 // Edit on a device: opens the connection form with all of the device's settings
@@ -4295,17 +5079,25 @@ unsafe fn device_edit(h: HWND) {
 unsafe fn edit_index(h: HWND, i: usize) {
     let d = ST.with(|s| s.borrow().devices[i].clone());
     open_form(h, PAGE_EDIT, Some(i));
-    apply_device(h, &d);
-    set_check(h, ID_SAVECONN, false);
-    set_status(h, &format!("Editing {}", d.name));
-    let first = ST.with(|s| s.borrow().panels.first().copied());
-    if let Some(p) = first { repaint_tree(p); }
+    quiet(|| apply_device(h, &d));
+    show_drawer(h, ID_FRIENDLY);
 }
 
 
-// "Modified 5 min ago" for entries saved by this version; older entries have no time
-fn modified_text(t: u64) -> String {
-    if t == 0 { "Modified unknown".into() } else { format!("Modified {}", ago(t)) }
+// "2026-12-24 11:20", in local time; entries of old versions have no time
+fn date_text(t: u64) -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(ft: *const [u32; 2], st: *mut [u16; 8]) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(tz: *const c_void, utc: *const [u16; 8], local: *mut [u16; 8]) -> i32;
+    }
+    if t == 0 { return "Unknown".into(); }
+    // a file time counts 100 ns steps from 1601
+    let f = (t + 11_644_473_600).saturating_mul(10_000_000);
+    let (mut u, mut l) = ([0u16; 8], [0u16; 8]);
+    let ok = unsafe { FileTimeToSystemTime(&[f as u32, (f >> 32) as u32], &mut u) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &u, &mut l) != 0 };
+    // year, month, weekday, day, hour, minute
+    if ok { format!("{:04}-{:02}-{:02} {:02}:{:02}", l[0], l[1], l[3], l[4], l[5]) } else { "Unknown".into() }
 }
 
 // the gateway a device uses: the saved gateway's name, else its server name, else none
@@ -4316,17 +5108,12 @@ fn gateway_label(s: &State, d: &Device) -> String {
 }
 
 // Save and Cancel show on the connection form
-unsafe fn form_buttons(h: HWND) {
-    let form = cur_view() == 0;
-    let _ = ShowWindow(ctl(h, ID_SAVEBTN), if form { SW_SHOW } else { SW_HIDE });
-    let _ = ShowWindow(ctl(h, ID_CANCELBTN), if form { SW_SHOW } else { SW_HIDE });
-}
 
 // New: an empty connection form on the General tab, focus on the server name
 unsafe fn new_connection(h: HWND) {
     open_form(h, PAGE_ADD, None);
-    clear_form(h);
-    let _ = SetFocus(Some(ctl(h, ID_SERVER)));
+    quiet(|| clear_form(h));
+    show_drawer(h, ID_FRIENDLY);
 }
 
 // empties the device fields: server, credential, gateway and the save checkbox
@@ -4337,18 +5124,26 @@ unsafe fn clear_form(h: HWND) {
     set_text(h, ID_SERVER, "");
     set_text(h, ID_FRIENDLY, "");
     inline_fill(h, &Device::default());
-    set_check(h, ID_SAVECONN, false);
     let defaults = DEFAULT_UI.with(|d| d.borrow().clone());
     if !defaults.is_empty() { ui_apply(h, &defaults); }
+    // a new device starts with the settings chosen on the Settings page
+    let own = ST.with(|s| s.borrow().defui.clone());
+    if matches!(FORM_PAGE.with(|f| f.get()), PAGE_ADD | PAGE_SET) && !own.is_empty() { ui_apply(h, &own); }
     refresh_form_combos(h);
-    form_buttons(h);
 }
 
 // Esc or Cancel while editing a device: back to the device list, nothing saved
+// Esc closes the drawer without saving. Handled before IsDialogMessage: Windows would look for a control with
+// the id of a Cancel button (2), which is the credential list here. An open drop-down list gets the key itself
+unsafe fn esc_drawer(msg: &MSG, root: HWND) -> bool {
+    let main = ST.with(|s| s.borrow().main);
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != VK_ESCAPE.0 as usize || !drawer_open() || (root != main && root != drawer_win()) { return false; }
+    if class_is(msg.hwnd, "combobox") && SendMessageW(msg.hwnd, CB_GETDROPPEDSTATE, None, None).0 != 0 { return false; }
+    edit_cancel(main);
+    true
+}
 unsafe fn edit_cancel(h: HWND) {
-    EDIT_IDX.with(|e| e.set(None));
     set_view(h, EDIT_BACK.with(|e| e.get()));
-    set_status(h, "Cancelled");
 }
 
 
@@ -4356,26 +5151,6 @@ unsafe fn edit_cancel(h: HWND) {
 fn device_title(d: &Device) -> String {
     if d.friendly.is_empty() { d.name.clone() } else { d.friendly.clone() }
 }
-// lays out the General tab for the current choices: the user name and password rows when the
-// credential is typed in, and the gateway rows when the gateway is typed in
-unsafe fn general_layout(h: HWND) {
-    let userpass = FORM_CRED.with(|c| c.get()) == CRED_INLINE;
-    let inline_gw = FORM_GW.with(|c| c.get()) == GW_INLINE;
-    let logon = csel(h, ID_GWLOGON).clamp(0, 5);
-    // a row is greyed out (label and field) when the current choices do not use it
-    let on = |id: isize, yes: bool| { let _ = EnableWindow(ctl(h, id), yes); };
-    for id in [ID_L_UUSER, ID_UPWD_USER, ID_L_UPWD, ID_UPWD_PASS] { on(id, userpass); }
-    for id in [ID_L_GWSRV, ID_GWSRV, ID_L_GWLOGON, ID_GWLOGON] { on(id, inline_gw); }
-    for id in [ID_L_GWTOK, ID_GWTOK] { on(id, inline_gw && logon == 3); }
-    for id in [ID_L_GWUSER, ID_GWUSER, ID_L_GWPASS, ID_GWPASS] { on(id, inline_gw && logon == 5); }
-    for id in [ID_L_GWCRED, ID_GWCRED] { on(id, inline_gw && logon == 4); }
-    on(ID_GWBYPASS, inline_gw);
-    // the token and the saved credential share a row, so only the one in use is shown
-    for (id, yes) in [(ID_L_GWTOK, logon != 4), (ID_GWTOK, logon != 4), (ID_L_GWCRED, logon == 4), (ID_GWCRED, logon == 4)] {
-        let _ = ShowWindow(ctl(h, id), if yes { SW_SHOW } else { SW_HIDE });
-    }
-}
-
 
 // the typed-in credential as one device field: user,encrypted password (no commas in the user name)
 unsafe fn inline_cred_string(h: HWND) -> String {
