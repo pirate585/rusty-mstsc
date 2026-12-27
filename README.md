@@ -145,17 +145,49 @@ cd macos
 
 The first build compiles FreeRDP and takes a while; later builds are faster. The script writes the `.app`, a `.zip` and a `.dmg` with checksums to `macos/dist/`.
 
-### Differences from the Windows version
+## Interface
+- New design with dark and light mode (red accent). It follows the macOS setting until you pick a theme; your choice is then remembered. Settings > Appearance can set it back to "Same as macOS". The app draws its own top bar in place of the macOS title bar.
+- Left panel: Quick Connect, Favorites, Devices, Credentials, Gateways, Settings.
+- Quick Connect: start a session without saving it, or save it as a device. It keeps its own session settings.
+- Device cards show name, address, credential, gateway, last connected, a live dot and a favorite star. Connect, Configure, Duplicate, Delete and "..." appear on hover.
+- The device editor is a panel on the right. A new credential or gateway can be typed in it and is saved with the device.
+- A dialog shows the progress of a new connection.
+- Enter saves and Escape closes in every editor.
+- Fonts: Inter and Lucide icons (licences in `assets/FONT-LICENSES.txt`).
 
-- **Full screen:** the remote desktop fills the window and adjusts its resolution to match.
-- **Passwords:** all saved passwords (for RDP hosts and the RD Gateway) are stored in one macOS Keychain item named `rusty-mstsc`, so you are asked for Keychain access once, not once per host.
-- **Certificate prompts:** the prompt for an untrusted (for example, self-signed) server certificate is brought to the front of the app.
-- **Files:**
+## Devices
+- Actions: Connect, Configure, Duplicate, Export, Favorite, Move up/down (Manual sort only), and Delete.
+- Sorting by device name, last connected, or manual order, in ascending or descending order. The choice is saved.
+- Multi-select: Cmd+A selects all, dragging draws a selection rectangle, a click adds or removes one device, Shift-click selects a range, and a click on empty space clears the selection.
+- Selection bar with Connect Selected, Delete Selected, and Clear.
+- Batch delete asks for confirmation. It removes device entries only; credentials and gateways are kept.
+- Export of `.rdp` files. Exported files never include the password or gateway token.
 
-  | File | Purpose |
-  | --- | --- |
-  | `~/Library/Application Support/rusty-mstsc/config.txt` | Settings. The app rewrites this file on connect, so close the app before editing it. |
-  | `~/Library/Logs/rusty-mstsc/freerdp.log` | FreeRDP log. Overwritten on each connection. |
+## Sessions
+- Live sessions window (the "N live" button in the top bar), showing each session's time open, with Disconnect per session and Disconnect all.
+- Disconnect in a device's "•••" menu.
+- When a connection fails or drops, a dialog says why in one sentence (name not found, no response, refused, wrong password, expired token, untrusted certificate, and so on) and whether the PC or the gateway is the cause. Buttons: Try again, Open log, Close. Sign-in errors have no Try again, so an account is not locked by repeated attempts.
+- After a network failure the app checks the PC or gateway itself (name lookup and TCP port) to find the cause.
+- Errors no longer appear in the bottom bar.
+- Failed connections are reported at once instead of after a hidden 15 second wait (needs the new `build-app.sh`).
+- Connect runs on Enter for the selection, or on the batch Connect button for several devices.
+- Devices whose password is not saved are skipped in a batch connect and listed in the status message.
+
+## Gateways
+- "Bypass the gateway for local addresses" is off for new gateways unless you turn it on.
+- New logon method "Saved credential", which uses an existing credential.
+
+## Settings
+- Settings (Cmd+,) holds the defaults for new devices: size, monitors, colour depth, audio, key combinations, redirected devices, auto-reconnect, and certificate policy. Existing devices are not changed.
+
+## Logs
+- Folder: `~/Library/Logs/rusty-mstsc`.
+- One file per day, `rusty-mstsc-<date>.log`, for all PCs.
+- Each session is one block between `SESSION <number>` and `END OF SESSION <number>`: app and macOS version, PC, user, gateway, options, FreeRDP's messages in time order, duration, exit code, network check, and the cause shown. Sessions that run at the same time do not mix.
+- A session's block is added when it ends. Until then its messages are in the `active` folder.
+- One-line events (start, connecting, ended, errors) carry the same session number.
+- Logs older than 7 days are deleted when the app starts and at each connection.
+- Passwords and tokens are not written.
 
 ### macOS updates
 
@@ -175,6 +207,14 @@ Builds installed before this change check only the latest release. Those builds 
 | Enter | Connect the selection |
 | Escape | Clear the selection |
 | Cmd-click / Shift-click | Toggle one / select a range |
+
+## Storage and security
+- Credentials and gateway passwords or tokens are stored in one macOS Keychain item.
+- The config file (`config.txt`) and the logs are owner-only (0600). Neither holds passwords.
+- Passwords are passed to FreeRDP through stdin, so they don't appear in the process list.
+- Keychain migration from the older format. Saved credentials from the earlier version are kept. If the app can't read the Keychain, it won't overwrite the stored data.
+- Updates are downloaded only from `github.com`. The version string is checked before it is used in a file name. Updates are verified with SHA-256 from the same release.
+- Host names containing commas or spaces are rejected before connecting.
 
 ### Known limitations
 
