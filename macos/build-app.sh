@@ -14,7 +14,7 @@ command -v brew >/dev/null || { echo "Homebrew required on build machine"; exit 
 brew install cmake ninja pkg-config git sdl3 sdl3_ttf sdl3_image openssl@3 cjson dylibbundler >/dev/null
 
 # ---- 1. FreeRDP from source: channels compiled in (no dlopen addins), no X11/server/proxy ----
-if [ ! -f "$VENDOR/.stamp-nodialog-14" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
+if [ ! -f "$VENDOR/.stamp-nodialog-15" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/dev/null 2>&1; then
   rm -rf "$SRC"; mkdir -p "$SRC" "$VENDOR"
   git clone --depth 1 --branch "$FREERDP_REF" https://github.com/FreeRDP/FreeRDP.git "$SRC"
   # hide the SDL "Connecting..." popup (big-font window): make its show/raise calls no-ops
@@ -60,6 +60,18 @@ if [ ! -f "$VENDOR/.stamp-nodialog-14" ] || ! ls "$VENDOR"/bin/sdl*freerdp* >/de
   SMON="$SRC/client/SDL/SDL3/sdl_monitor.cpp"
   perl -0pi -e 's/\t\tbool highDpi = dpi > 100;\n/\t\tbool highDpi = false;\n\t\tfloat dens = 1.0f;\n\t\tif (auto dm = SDL_GetDesktopDisplayMode(id))\n\t\t\tdens = dm->pixel_density;\n\t\tif ((dens < 1.0f) || (dens > 8.0f))\n\t\t\tdens = 1.0f;\n\t\tif ((dpi < 0.5f) || (dpi > 8.0f))\n\t\t\tdpi = 1.0f;\n\t\trect.w = static_cast<int>(static_cast<float>(rect.w) * dens + 0.5f) & ~1;\n\t\trect.h = static_cast<int>(static_cast<float>(rect.h) * dens + 0.5f);\n/; s/const auto factor = dpi \/ 96\.0f \* 100\.0f;/const auto factor = dpi * dens * 100.0f;/; s/(\t\tmonitors\.emplace_back\(monitor\);\n\t\}\n\treturn freerdp_settings_set_monitor_def_array_sorted)/\t\tif (monitor.is_primary \&\& (factor >= 100.0f) \&\& (factor <= 500.0f))\n\t\t\t(void)freerdp_settings_set_uint32(settings, FreeRDP_DesktopScaleFactor, static_cast<UINT32>(factor));\n$1/' "$SMON"
   grep -q "dm->pixel_density" "$SMON" && grep -q "dpi \* dens \* 100" "$SMON" && grep -q "FreeRDP_DesktopScaleFactor, static_cast" "$SMON" || echo "(initial-size patch did not fully match: check $SMON)"
+  # FIX (tiny text in a window on Retina): for a fixed size FreeRDP told the PC 100 % at connect, and the real scale
+  # only after the window was resized. Set the display's scale before connecting ...
+  perl -0pi -e 's/(\tif \(!freerdp_settings_get_bool\(settings, FreeRDP_Fullscreen\) &&\n\t    !freerdp_settings_get_bool\(settings, FreeRDP_UseMultimon\)\)\n)\t\treturn TRUE;\n/$1\t{\n\t\tconst auto& wids = sdl->monitorIds();\n\t\tif (!wids.empty())\n\t\t{\n\t\t\tfloat wscale = SDL_GetDisplayContentScale(wids.front());\n\t\t\tif (auto dm = SDL_GetDesktopDisplayMode(wids.front()))\n\t\t\t\twscale *= dm->pixel_density;\n\t\t\tif ((wscale >= 1.0f) \&\& (wscale <= 5.0f))\n\t\t\t\t(void)freerdp_settings_set_uint32(settings, FreeRDP_DesktopScaleFactor, static_cast<UINT32>(wscale * 100.0f));\n\t\t}\n\t\treturn TRUE;\n\t}\n/' "$SMON"
+  grep -q "wscale \* 100" "$SMON" || echo "(window scale patch did not match: check $SMON)"
+  # ... and send the window's size and scale as soon as the PC can take them, not at the next resize.
+  perl -0pi -e 's/(\tWLog_DBG\(TAG, "DisplayControlCapsPdu: setting the window as resizable"\);\n)/$1\tauto wmon = static_cast<const rdpMonitor*>(freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, 0));\n\tif (wmon \&\& (wmon->attributes.desktopScaleFactor >= 100))\n\t\t(void)sendResize();\n/' "$SDISP"
+  grep -q "wmon->attributes" "$SDISP" || echo "(window resize patch did not match: check $SDISP)"
+  # Closing the session window ends FreeRDP with the same exit code as a lost connection. Write a line to the log, so
+  # that rusty-mstsc can tell the two apart (CLOSED_BY_USER in main.rs).
+  SFRE="$SRC/client/SDL/SDL3/sdl_freerdp.cpp"
+  perl -0pi -e 's/(\n(\t+)freerdp_abort_connect_context\(sdl->context\(\)\);)/\n$2WLog_Print(sdl->log, WLOG_INFO, "rusty-mstsc: session window closed by the user");$1/g' "$SFRE"
+  [ "$(grep -c "session window closed by the user" "$SFRE")" = 2 ] || echo "(window-close patch did not match: check $SFRE)"
   # FIX: window is created with pixel width as points, so SDL centers it off-screen (x = -half). Re-center after resize.
   perl -0pi -e 's/(\t\(void\)SDL_SetWindowSize\(_window, w, h\);\n)/$1\t(void)SDL_SetWindowPosition(_window, startupX, startupY);\n/' "$SWIN"
   # FIX: a windowed size set on a window created fullscreen breaks the fullscreen transition (quarter screen). Skip it for fullscreen.
@@ -123,7 +135,7 @@ HPP
   cmake --build "$SRC/b"
   cmake --install "$SRC/b"
   cp "$SRC/LICENSE" "$VENDOR/LICENSE"
-  touch "$VENDOR/.stamp-nodialog-14"
+  touch "$VENDOR/.stamp-nodialog-15"
 fi
 BIN="$(ls "$VENDOR"/bin/sdl*freerdp* | head -1)"
 

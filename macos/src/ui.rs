@@ -261,6 +261,16 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str, desc: &str) {
     p.rect_filled(s, 10.0, if *on { c.primary } else { c.off });
     p.circle_filled(pos2(egui::lerp(s.left() + 10.0..=s.right() - 10.0, t), s.center().y), 8.0, Color32::WHITE);
 }
+// full screen always follows the display, so there the switch only shows that it is on
+fn resize_switch(ui: &mut Ui, h: &mut Host, narrow: bool) {
+    let full = h.res >= 8 || h.multimon;
+    let desc = if narrow { "" } else if full { "Always on in full screen" } else { "Needs Windows 8.1 / Server 2012 R2 or later" };
+    ui.add_enabled_ui(!full, |ui| {
+        let mut on = full || h.dynres;
+        toggle(ui, &mut on, "Resize the remote desktop with the window", desc);
+        if !full { h.dynres = on; }
+    });
+}
 fn tick(ui: &mut Ui, on: &mut bool, label: &str) {
     let c = pal();
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -429,6 +439,7 @@ fn session_panel(ui: &mut Ui, id: &str, h: &mut Host, tab: &mut Tab, narrow: boo
             };
             if narrow {
                 size_and_colour(ui, h);
+                resize_switch(ui, h, true);
                 toggle(ui, &mut h.multimon, "Use all monitors", "");
                 toggle(ui, &mut h.bar, "Connection bar", "");
             } else {
@@ -436,6 +447,7 @@ fn session_panel(ui: &mut Ui, id: &str, h: &mut Host, tab: &mut Tab, narrow: boo
                 ui.columns(2, |cs| {
                     for u in cs.iter_mut() { u.spacing_mut().item_spacing = vec2(8.0, 8.0); }
                     card(&mut cs[0], 16, |ui| size_and_colour(ui, h));
+                    resize_switch(&mut cs[1], h, false);
                     toggle(&mut cs[1], &mut h.multimon, "Use all my monitors", "Spread the session over every display");
                     toggle(&mut cs[1], &mut h.bar, "Display the connection bar", "Show the top control bar when in full screen");
                 });

@@ -80,6 +80,7 @@ struct Host {
     audio: usize, keyb: usize, printers: bool, clipboard: bool, drives: bool, smart: bool,
     perf: usize, feats: [bool; 6], bmp: bool, recon: bool, auth: usize, admin: bool,
     last_connected: i64,
+    dynres: bool, // a fixed-size session follows the size of its window
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,7 +103,7 @@ impl Default for Host {
             name: String::new(), friendly: String::new(), cred: None, gw: None, fav: false,
             res: 8, multimon: false, color: 3, bar: true, audio: 0, keyb: 2, printers: true, clipboard: true,
             drives: false, smart: false, perf: 0, feats: PRESETS[0], bmp: true, recon: true, auth: 2, admin: false,
-            last_connected: 0,
+            last_connected: 0, dynres: true,
         }
     }
 }
@@ -120,6 +121,7 @@ impl Host {
             self.audio.to_string(), self.keyb.to_string(), bit(self.printers).into(), bit(self.clipboard).into(),
             bit(self.drives).into(), bit(self.smart).into(), self.perf.to_string(), feats,
             bit(self.bmp).into(), bit(self.recon).into(), self.auth.to_string(), bit(self.admin).into(), self.last_connected.to_string(),
+            bit(self.dynres).into(),
         ];
         let sep = SEP.to_string();
         fields.join(sep.as_str())
@@ -144,6 +146,7 @@ impl Host {
             drives: flag(13), smart: flag(14), perf: num(15, 0).min(6), feats, bmp: flag(17), recon: flag(18),
             auth: num(19, 2).min(2), admin: flag(20),
             last_connected: g(21).parse::<i64>().unwrap_or(0),
+            dynres: g(22) != "0", // on for entries saved before this setting existed
         }
     }
 }
@@ -435,6 +438,8 @@ enum Verdict { Quiet, NeedProbe { gateway: bool }, Problem { lost: bool, text: S
 
 // Exit codes and log texts are those of the bundled FreeRDP 3.16 (client/SDL/SDL3/sdl_freerdp.cpp).
 // A refused connection can show up there as a TLS or transport error, so network causes are decided by probe().
+// logged when the user closes the session window (added by build-app.sh) or uses FreeRDP's disconnect key
+const CLOSED_BY_USER: [&str; 2] = ["rusty-mstsc: session window closed by the user", "pressed, disconnecting RDP session"];
 const DESKTOP_SHOWN: &str = "Local framebuffer format"; // logged when the remote desktop is first drawn
 fn has(hay: &[u8], needle: &[u8]) -> bool { hay.windows(needle.len()).any(|w| w == needle) }
 fn diagnose(f: &Facts) -> Verdict {
@@ -449,6 +454,7 @@ fn diagnose(f: &Facts) -> Verdict {
     let gw = f.gw.map(|(h, _)| format!("Gateway \"{}\"", split_port(h, 0).0)).unwrap_or_default();
 
     // the session ended normally, or the user closed it
+    if CLOSED_BY_USER.iter().any(|t| log.contains(t)) { return Verdict::Quiet; } // the exit code would say "connection lost"
     let info = last_word("ERRINFO_");
     match f.exit {
         None => return problem("The remote desktop window stopped unexpectedly.".into(), "Open the log for details.", true),
@@ -708,7 +714,9 @@ fn build_args(h: &Host, server: &str, user: &str, pass: &str, gw: Option<&Gatewa
     } else {
         let (w, hh) = RES[h.res as usize];
         a.push(format!("/size:{}x{}", w, hh));
-        a.push("/smart-sizing".into());
+        // resize the remote desktop with the window (hosts without support: the window just cannot be resized).
+        // FreeRDP does not allow both options together.
+        a.push(if h.dynres && !h.multimon { "+dynamic-resolution".into() } else { "/smart-sizing".into() });
     }
     if h.multimon { a.push("/multimon".into()); }
     a.push(format!("/bpp:{}", BPP[h.color.min(3)]));
@@ -747,6 +755,7 @@ fn rdp_text(h: &Host, user: &str, gw: Option<&Gateway>) -> String {
     o += &format!("full address:s:{}\nusername:s:{}\n", h.name.trim(), user);
     o += &format!("screen mode id:i:{}\ndesktopwidth:i:{}\ndesktopheight:i:{}\n", if h.res >= 8 { 2 } else { 1 }, w, hh);
     o += &format!("session bpp:i:{}\nuse multimon:i:{}\ndisplayconnectionbar:i:{}\n", BPP[h.color.min(3)], h.multimon as i32, h.bar as i32);
+    o += &format!("dynamic resolution:i:{}\n", h.dynres as i32);
     o += &format!("audiomode:i:{}\nkeyboardhook:i:{}\n", h.audio, h.keyb);
     o += &format!("redirectprinters:i:{}\nredirectclipboard:i:{}\nredirectsmartcards:i:{}\ndrivestoredirect:s:{}\n",
         h.printers as i32, h.clipboard as i32, h.smart as i32, if h.drives { "*" } else { "" });
@@ -1101,6 +1110,7 @@ impl App {
                 "desktopheight" => dh = n as u32,
                 "session bpp" => if let Some(i) = BPP.iter().position(|b| *b as i32 == n) { h.color = i },
                 "use multimon" => h.multimon = n == 1,
+                "dynamic resolution" => h.dynres = n == 1,
                 "audiomode" => h.audio = n.clamp(0, 2) as usize,
                 "keyboardhook" => h.keyb = n.clamp(0, 2) as usize,
                 "authentication level" => h.auth = n.clamp(0, 2) as usize,
