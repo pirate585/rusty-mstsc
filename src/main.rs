@@ -162,6 +162,7 @@ const ID_BATCH_CONN: isize = 51;
 const ID_BATCH_DEL: isize = 52;
 const ID_BATCH_CLEAR: isize = 53;
 const BATCH_IDS: [isize; 4] = [ID_BATCH_LBL, ID_BATCH_CONN, ID_BATCH_DEL, ID_BATCH_CLEAR];
+const IID_EXTENDED: u128 = 0x302D8188_0052_4807_806A_362B628F9AC5; // IMsRdpExtendedSettings
 const IID_NONSCRIPTABLE5: u128 = 0x4F6996D5_D7B1_412C_B0FF_063718566907;
 const TIMER_RESIZE: usize = 1;
 const TIMER_CONNECT: usize = 2;
@@ -247,6 +248,7 @@ fn err_text(e: &ComErr) -> String {
 struct Disp(IDispatch);
 impl Disp {
     unsafe fn invoke(&self, name: &str, flags: DISPATCH_FLAGS, args: &mut [VARIANT]) -> ComResult {
+        let _real = RealPixels::on(); // windows the control creates must match the session window they go in
         let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let mut id = 0i32;
         self.0.GetIDsOfNames(&GUID::zeroed(), &PCWSTR(w.as_ptr()), 1, 0x0409, &mut id)?;
@@ -318,6 +320,21 @@ impl Disp {
         drop(unk);
         ok
     }
+    // Windows' text scaling for the session from its first picture on: IMsRdpExtendedSettings::put_Property (vtable slot 3).
+    // The server ignores both values unless both are valid (100-500, and 100, 140 or 180)
+    unsafe fn set_scale(&self, percent: i32) -> bool {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if self.0.query(&GUID::from_u128(IID_EXTENDED), &mut p).is_err() || p.is_null() { return false; }
+        let unk = IUnknown::from_raw(p);
+        let vt = *(p as *mut *const usize);
+        let f: unsafe extern "system" fn(*mut c_void, *const u16, *const VARIANT) -> HRESULT = std::mem::transmute(*vt.add(3));
+        let ok = [("DesktopScaleFactor", percent as u32), ("DeviceScaleFactor", 100)].into_iter().all(|(n, v)| {
+            let (n, v) = (BSTR::from(n), VARIANT::from(v)); // must be an unsigned 32-bit value
+            f(p, n.as_ptr(), &v).is_ok()
+        });
+        drop(unk);
+        ok
+    }
     // target-host password: IMsRdpClientNonScriptable::put_ClearTextPassword (vtable slot 3)
     unsafe fn set_password(&self, pw: &str) -> bool {
         let mut p: *mut c_void = std::ptr::null_mut();
@@ -349,6 +366,14 @@ impl IDispatch_Impl for Sink_Impl {
         unsafe {
             // 1 Connecting, 2 Connected, 3 LoginComplete, 4 Disconnected(reason), 10 FatalError, 11 Warning
             let mut arg = 0i32;
+            // 15 ConfirmClose: the X on the full-screen connection bar. The answer is "not yet", and the main window asks
+            // the same question as for the X of a session window
+            if id == 15 {
+                if p.is_null() || (*p).cArgs < 1 || (*p).rgvarg.is_null() { return Ok(()); }
+                let v = &mut (*(*p).rgvarg).Anonymous.Anonymous;
+                if v.vt.0 != VT_BYREF.0 | VT_BOOL.0 || v.Anonymous.pboolVal.is_null() { return Ok(()); }
+                *v.Anonymous.pboolVal = VARIANT_BOOL(0);
+            }
             if !p.is_null() && (*p).cArgs >= 1 && !(*p).rgvarg.is_null() {
                 arg = vget_i32(&*(*p).rgvarg).unwrap_or(0);
             }
@@ -528,6 +553,7 @@ struct Session {
     gw: String,         // that gateway's name
     live: bool,         // has signed in
     dynres: bool,       // false with multimon
+    dpi: i32,           // scaling of the monitor its window is on
     last: (i32, i32),   // size last sent to the server
     retries: u8,
     full: bool,         // starts in full screen
@@ -573,6 +599,38 @@ thread_local! {
 static DPI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
 fn dpi() -> i32 { DPI.load(std::sync::atomic::Ordering::Relaxed) }
 fn sc(v: i32) -> i32 { v * dpi() / 96 }
+
+// Windows stretches the windows of this app on a monitor whose scaling differs from the main one, which blurs them.
+// Session windows are made "per monitor aware" instead: they get the real pixels of the monitor they are on. A window
+// takes this over from the thread that creates it, so it is switched on around the calls that need it and off again by
+// drop. Sizes and positions are real pixels meanwhile. Before Windows 10 1607 this does nothing
+struct RealPixels(*mut c_void);
+type SetCtx = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type DpiOf = unsafe extern "system" fn(HWND) -> u32;
+unsafe fn dpi_calls() -> Option<(SetCtx, DpiOf)> {
+    static CALLS: std::sync::OnceLock<Option<(SetCtx, DpiOf)>> = std::sync::OnceLock::new();
+    *CALLS.get_or_init(|| {
+        let u = GetModuleHandleW(w!("user32.dll")).ok()?;
+        Some((std::mem::transmute::<_, SetCtx>(GetProcAddress(u, s!("SetThreadDpiAwarenessContext"))?),
+            std::mem::transmute::<_, DpiOf>(GetProcAddress(u, s!("GetDpiForWindow"))?)))
+    })
+}
+impl RealPixels {
+    // -4 is DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (Windows 10 1703), -3 the first version of it (1607).
+    // The call returns null when Windows does not know the value
+    unsafe fn on() -> Self {
+        let Some(c) = dpi_calls() else { return RealPixels(std::ptr::null_mut()) };
+        let old = (c.0)(-4isize as *mut c_void);
+        RealPixels(if old.is_null() { (c.0)(-3isize as *mut c_void) } else { old })
+    }
+}
+impl Drop for RealPixels {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { if let Some(c) = dpi_calls() { (c.0)(self.0); } } } }
+}
+// the scaling of the monitor a session window is on
+unsafe fn window_dpi(win: HWND) -> i32 {
+    match dpi_calls().map_or(0, |c| (c.1)(win)) { 0 => dpi(), d => d as i32 }
+}
 
 // full System32 path: no lookup in the app folder
 fn sys_exe(name: &str) -> std::path::PathBuf {
@@ -1932,6 +1990,25 @@ unsafe extern "system" fn sess_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             resize_session(h);
             LRESULT(0)
         }
+        // now on a monitor with another scaling: take the size Windows suggests (it keeps the window as big as it looked),
+        // or fill the new monitor in full screen, and send the new text scaling
+        WM_DPICHANGED => {
+            let now = (w.0 & 0xffff) as i32;
+            let Some((id, multimon, full)) = ST.with(|s| s.borrow_mut().sessions.iter_mut().find(|x| x.win == h).map(|x| {
+                x.dpi = now;
+                x.last = (0, 0); // also when the size stays the same
+                x.retries = 0;
+                (x.id, x.multimon, x.before_full.is_some())
+            })) else { return LRESULT(0) };
+            log_line(&format!("#{id} window is on a monitor with {} % scaling", session_scale(now)));
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let r = if !full { Some(*(l.0 as *const RECT)) }
+                else if !multimon && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { Some(mi.rcMonitor) }
+                else { None };
+            if let Some(r) = r { let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE); }
+            SetTimer(Some(h), TIMER_RESIZE, 600, None);
+            LRESULT(0)
+        }
         WM_TIMER if w.0 == TIMER_REVEAL => { reveal(h); LRESULT(0) }
         WM_TIMER if w.0 == TIMER_CONNECT => {
             let _ = KillTimer(Some(h), TIMER_CONNECT);
@@ -1963,6 +2040,7 @@ unsafe extern "system" fn sess_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
 unsafe fn set_full(win: HWND, on: bool) {
     let Some((multimon, before)) = ST.with(|s| s.borrow().sessions.iter().find(|x| x.win == win).map(|x| (x.multimon, x.before_full))) else { return };
     if on == before.is_some() { return; }
+    let _real = RealPixels::on();
     if on {
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         if GetWindowPlacement(win, &mut wp).is_err() { return; }
@@ -1988,25 +2066,30 @@ unsafe fn set_full(win: HWND, on: bool) {
     }
 }
 
+// the resolution for a session that fills `rc`, within what the server accepts (the width must be even)
+fn session_size(rc: RECT) -> (i32, i32) { ((rc.right - rc.left).clamp(200, 8192) & !1, (rc.bottom - rc.top).clamp(200, 8192)) }
+fn session_scale(dpi: i32) -> i32 { (dpi * 100 / 96).clamp(100, 500) } // text size in percent, as on the monitor of the window
+
 // ask the server to change resolution (IMsRdpClient9, server 8.1+). SmartSizing covers failures.
 unsafe fn resize_session(win: HWND) {
-    let Some((id, rdp, last, retries)) = ST.with(|s| s.borrow().sessions.iter()
-        .find(|x| x.win == win && x.dynres).map(|x| (x.id, x.rdp.clone(), x.last, x.retries))) else { return };
+    let Some((id, rdp, last, retries, sdpi)) = ST.with(|s| s.borrow().sessions.iter()
+        .find(|x| x.win == win && x.dynres).map(|x| (x.id, x.rdp.clone(), x.last, x.retries, x.dpi))) else { return };
     if IsIconic(win).as_bool() || rdp.get_i32("Connected") != 1 { return; }
     let mut rc = RECT::default();
     if GetClientRect(win, &mut rc).is_err() { return; }
-    let w = (rc.right - rc.left).clamp(200, 8192) & !1;
-    let h = (rc.bottom - rc.top).clamp(200, 8192);
+    let (w, h) = session_size(rc);
     if (w, h) == last { return; }
-    let scale = (dpi() * 100 / 96).clamp(100, 500);
+    let scale = session_scale(sdpi);
     // width, height, physical w/h (0 = unknown), orientation, desktop scale, device scale
     let mut args = [w.to_v(), h.to_v(), 0.to_v(), 0.to_v(), 0.to_v(), scale.to_v(), 100.to_v()];
     let ok = rdp.invoke("UpdateSessionDisplaySettings", DISPATCH_METHOD, &mut args).is_ok();
     ST.with(|s| if let Some(x) = s.borrow_mut().sessions.iter_mut().find(|x| x.id == id) {
         if ok { x.last = (w, h); x.retries = 0; } else { x.retries = x.retries.saturating_add(1); }
     });
+    if ok { log_line(&format!("#{id} display set to {w}x{h} at {scale} %")); }
     // display channel may not be ready right after logon
-    if !ok && retries < 5 { SetTimer(Some(win), TIMER_RESIZE, 1500, None); }
+    else if retries < 5 { SetTimer(Some(win), TIMER_RESIZE, 1500, None); }
+    else if retries == 5 { log_line(&format!("#{id} the remote computer does not change its resolution; the picture is scaled to fit instead")); }
 }
 
 type AxInit = unsafe extern "system" fn() -> BOOL;
@@ -2140,6 +2223,7 @@ unsafe fn paint_box(d: HWND, dc: HDC) {
 unsafe fn place_box() {
     let Some(b) = top_box() else { return };
     if IsIconic(b.owner).as_bool() { return; }
+    let _real = RealPixels::on(); // DWM only knows real pixels
     let mut m = RECT::default();
     // without the invisible border that Windows adds around a window
     if DwmGetWindowAttribute(b.owner, DWMWA_EXTENDED_FRAME_BOUNDS, &mut m as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32).is_err() {
@@ -2147,15 +2231,19 @@ unsafe fn place_box() {
     }
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(MonitorFromWindow(b.owner, MONITOR_DEFAULTTONEAREST), &mut mi);
-    let (work, mut r) = (mi.rcWork, RECT::default());
-    let _ = GetWindowRect(b.win, &mut r);
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let work = mi.rcWork;
     // Windows 11 rounds the corners of a normal window: the dark layer follows. Windows 10 ignores this
     let round = !IsZoomed(b.owner).as_bool() && GetWindowLongW(b.owner, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
     let v: i32 = if round { 2 } else { 1 };
     let _ = DwmSetWindowAttribute(b.shade, DWMWINDOWATTRIBUTE(33), &v as *const i32 as *const c_void, 4);
-    let _ = SetWindowPos(b.win, Some(HWND_TOP), ((m.left + m.right - w) / 2).min(work.right - w).max(work.left),
-        ((m.top + m.bottom - h) / 2).min(work.bottom - h).max(work.top), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // twice: on a monitor with another scaling the box changes its size when it arrives there
+    for _ in 0..2 {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(b.win, &mut r);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let _ = SetWindowPos(b.win, Some(HWND_TOP), ((m.left + m.right - w) / 2).min(work.right - w).max(work.left),
+            ((m.top + m.bottom - h) / 2).min(work.bottom - h).max(work.top), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
     // directly below the box, so above an open drawer
     let _ = SetWindowPos(b.shade, Some(b.win), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
@@ -2457,6 +2545,7 @@ unsafe fn connect(h: HWND) {
     let i = slider(h) as usize;
     let full = i >= 8;
     let multimon = checked(h, ID_MON);
+    let real = RealPixels::on(); // until the session window and the control in it exist
     let (dw, dh) = if full { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } else { RES[i] };
 
     // session window
@@ -2467,11 +2556,30 @@ unsafe fn connect(h: HWND) {
     let sess = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RmSession"), &HSTRING::from(title),
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         None, None, Some(hi.into()), None).unwrap();
+    let sdpi = window_dpi(sess);
+    if !full {
+        // the frame is thicker on a monitor with more scaling: correct the size for the frame it really has
+        let (mut o, mut c) = (RECT::default(), RECT::default());
+        if GetWindowRect(sess, &mut o).is_ok() && GetClientRect(sess, &mut c).is_ok() {
+            let (fw, fh) = (o.right - o.left - c.right, o.bottom - o.top - c.bottom);
+            let _ = SetWindowPos(sess, None, 0, 0, dw + fw, dh + fh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     let Some((_hw, rdp)) = make_host(sess) else {
         let _ = DestroyWindow(sess);
         set_error(h, "mstscax/atl not available");
         return;
     };
+    // start at exactly the size that will be on the screen, so that the first picture is sharp. Windows makes a window
+    // that is too big for the screen smaller, and full screen can be on a monitor other than the main one
+    let (dw, dh) = if multimon && full { (dw, dh) } else {
+        let mut rc = RECT::default();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if full && GetMonitorInfoW(MonitorFromWindow(sess, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() { rc = mi.rcMonitor; }
+        else { let _ = GetClientRect(sess, &mut rc); }
+        session_size(rc)
+    };
+    drop(real);
     let (user, pass) = form_cred(h).map(|c| (c.user, c.pass)).unwrap_or_default();
     let mut failed: Vec<&'static str> = vec![];
 
@@ -2479,6 +2587,8 @@ unsafe fn connect(h: HWND) {
     if !user.is_empty() { rdp.set("UserName", BSTR::from(user.as_str()), &mut failed); }
     rdp.set("DesktopWidth", dw, &mut failed);
     rdp.set("DesktopHeight", dh, &mut failed);
+    if !rdp.set_scale(session_scale(sdpi)) { failed.push("text scaling"); }
+    log_line(&format!("#{id} starts at {dw}x{dh}, {} %", session_scale(sdpi)));
     rdp.set("ColorDepth", BPP[csel(h, ID_COLOR).clamp(0, 3) as usize], &mut failed);
     if !pass.is_empty() && !rdp.set_password(&pass) { failed.push("password"); }
 
@@ -2582,12 +2692,12 @@ unsafe fn connect(h: HWND) {
     let sink_ok = cp_out.is_some();
     if !sink_ok {
         ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
-            server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
+            server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, dpi: sdpi, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
         connect_failed(h, id, format!("Cannot receive events from the RDP control ({why}); not connecting"));
         return;
     }
     ST.with(|s| s.borrow_mut().sessions.push(Session { id, win: sess, rdp: rdp.clone(), cp: cp_out, cookie,
-        server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
+        server: server.clone(), user: user.clone(), via_gw: gw.mode == 1, dynres: !multimon, dpi: sdpi, last: (0, 0), retries: 0, full, multimon, before_full: None, live: false, gw: if gw.mode == 1 { gw.host.trim().to_string() } else { String::new() } }));
     update_cred_btns(h);
     if !failed.is_empty() { log_line(&format!("#{id} {server}: settings not applied: {}", failed.join(", "))); }
     // Through a gateway the control reports its own errors. A test of our own would be wrong there: a private access
@@ -2631,6 +2741,7 @@ unsafe fn reveal(win: HWND) {
     if IsWindowVisible(win).as_bool() { return; }
     let Some((full, main)) = ST.with(|s| { let s = s.borrow(); s.sessions.iter().find(|x| x.win == win).map(|x| (x.full, s.main)) }) else { return };
     let _ = ShowWindow(win, if full { SW_SHOWMAXIMIZED } else { SW_SHOW });
+    if full { set_full(win, true); } // at once: a framed window would shrink the picture until the sign-in is done
     // a question the control is asking (certificate, password) keeps the focus
     let _ = SetForegroundWindow(GetLastActivePopup(win));
     show_waiting(main);
@@ -3196,7 +3307,10 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
             let msg = if ev == 4 { format!("Disconnected: {}", reason_text(arg)) } else { format!("Fatal error: {arg}") };
             let rdp = ST.with(|s| s.borrow().sessions.iter().find(|x| x.id == sid).map(|x| x.rdp.clone()));
             let (ext, says) = rdp.map(|r| { let ext = r.get_i32("ExtendedDisconnectReason"); (ext, r.error_text(arg, ext)) }).unwrap_or_default();
-            if ev == 4 && arg <= 3 {
+            // signed out or disconnected on purpose, inside the session or by an administrator: not an error,
+            // whatever number the control gives
+            let normal = ev == 4 && (arg <= 3 || matches!(ext, 1 | 2 | 11 | 12));
+            if normal {
                 // an ordinary end of a session: Windows only has "an internal error has occurred" for these, which is not true
                 log_line(&format!("#{sid} {server}: session ended: {}{}", reason_text(arg), ext_text(ext)));
             } else {
@@ -3204,7 +3318,7 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
             }
             // a code without a text of its own here: show Windows' explanation
             let msg = if ev == 4 && reason_text(arg) == format!("code {arg}") && !says.is_empty() { format!("Disconnected: {} (code {arg})", says.trim_end_matches('.')) } else { msg };
-            if ev == 10 || arg > 3 {
+            if !normal {
                 connect_failed(h, sid, msg); // closes the session and offers Retry
             } else {
                 disconnect(h, sid);
@@ -3215,6 +3329,7 @@ unsafe fn on_event(h: HWND, sid: u32, ev: i32, arg: i32) {
         8 => if IsWindowVisible(win).as_bool() { set_full(win, true) },
         9 => set_full(win, false),
         14 => { let _ = ShowWindow(win, SW_MINIMIZE); }
+        15 => close_session(h, win),
         11 => log_line(&format!("#{sid} {server}: warning {arg} from the RDP control")),
         17 => log_line(&format!("#{sid} {server}: connection lost, reconnecting")),
         _ => {}
