@@ -213,8 +213,8 @@ struct App {
     freerdp: String,
     update_src: String,
     loglevel: String,
-    upd: Arc<Mutex<Option<(String, String)>>>,
-    upd_prompt: Option<(String, String)>,
+    upd: Arc<Mutex<Option<Update>>>,
+    upd_prompt: Option<Update>,
     upd_result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
     upd_busy: bool,
     upd_manual: bool,
@@ -618,38 +618,79 @@ fn bool_key(seg: &str, key: &str, val: bool) -> bool {
     let t = if val { "true" } else { "false" };
     seg.contains(&format!("\"{}\": {}", key, t)) || seg.contains(&format!("\"{}\":{}", key, t))
 }
-// newest non-draft, non-prerelease release in a GitHub release list (or a single release object) that has a macOS download
-fn pick_mac_release(body: &str) -> Option<(Vec<u32>, String)> {
-    // each release starts at its "tag_name" and runs up to the next one (its draft/prerelease flags and assets sit inside)
+// one version in the update window
+#[derive(Clone, PartialEq, Debug)]
+struct Release { ver: String, tag: String, date: String, notes: String }
+#[derive(Clone)]
+struct Update { link: String, releases: Vec<Release> } // newest first, never empty
+
+// the text of a JSON string field, with \n, \" and \uXXXX decoded; empty if it is missing or null
+fn json_text(seg: &str, key: &str) -> String {
+    let k = format!("\"{}\"", key);
+    let Some(v) = seg.find(&k).and_then(|i| seg[i + k.len()..].trim_start().strip_prefix(':')).and_then(|r| r.trim_start().strip_prefix('"')) else { return String::new() };
+    let hex = |c: &mut std::str::Chars| c.by_ref().take(4).fold(0, |n, d| n * 16 + d.to_digit(16).unwrap_or(0));
+    let (mut out, mut c) = (String::new(), v.chars());
+    while let Some(ch) = c.next() {
+        match ch {
+            '"' => break,
+            '\\' => match c.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r' | 'b' | 'f') => {}
+                Some('u') => {
+                    let mut n = hex(&mut c);
+                    if (0xD800..0xDC00).contains(&n) { // first half of a pair, e.g. an emoji
+                        let mut d = c.clone();
+                        if (d.next(), d.next()) == (Some('\\'), Some('u')) {
+                            let low = hex(&mut d);
+                            if (0xDC00..0xE000).contains(&low) { n = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00); c = d; }
+                        }
+                    }
+                    out.push(char::from_u32(n).unwrap_or('\u{FFFD}'));
+                }
+                Some(x) => out.push(x),
+                None => break,
+            },
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+// the macOS releases newer than `than` in a GitHub release list (or a single release object), newest first.
+// Left out: drafts, pre-releases, and releases without a macOS download (Windows only).
+fn mac_releases(body: &str, than: &str) -> Vec<Release> {
+    // each release starts at its "tag_name" and runs up to the next one (its flags, assets and notes sit inside)
     let starts: Vec<usize> = body.match_indices("\"tag_name\"").map(|(i, _)| i).collect();
-    let mut best: Option<(Vec<u32>, String)> = None;
+    let mut v = vec![];
     for (k, &s) in starts.iter().enumerate() {
         let seg = &body[s..starts.get(k + 1).copied().unwrap_or(body.len())];
         if bool_key(seg, "draft", true) || bool_key(seg, "prerelease", true) { continue; }
-        let Some(tag) = json_strs(seg, "tag_name").into_iter().next() else { continue };
         let has_mac = json_strs(seg, "name").iter().any(|n| { let n = n.to_lowercase(); n.contains("macos") && (n.ends_with(".dmg") || n.ends_with(".zip")) });
-        if !has_mac { continue; }
-        let v = ver_parts(&tag);
-        if best.as_ref().map_or(true, |b| v > b.0) { best = Some((v, tag)); }
+        let tag = json_text(seg, "tag_name");
+        if !has_mac || ver_parts(&tag) <= ver_parts(than) { continue; }
+        v.push(Release {
+            ver: tag.trim_start_matches('v').to_string(), date: json_text(seg, "published_at").chars().take(10).collect(),
+            notes: json_text(seg, "body").chars().take(20_000).collect(), tag,
+        });
     }
-    best
+    v.sort_by_key(|r| std::cmp::Reverse(ver_parts(&r.ver)));
+    v
 }
-fn check_update(src: String, slot: Arc<Mutex<Option<(String, String)>>>) {
+fn check_update(src: String, slot: Arc<Mutex<Option<Update>>>) {
     // owner/repo: read the recent release list, not just "latest", because the newest release may be Windows-only
     let repo = if src.starts_with("http") { None } else { Some(src.clone()) };
     let url = match &repo {
-        Some(r) => format!("https://api.github.com/repos/{}/releases?per_page=30", r),
+        Some(r) => format!("https://api.github.com/repos/{}/releases?per_page=100", r),
         None => src,
     };
     let Some(body) = curl_text(&url) else { return };
-    let Some((v, tag)) = pick_mac_release(&body) else { return };
-    if v > ver_parts(VERSION) {
-        let page = match &repo {
-            Some(r) => format!("https://github.com/{}/releases/tag/{}", r, tag),
-            None => format!("{}/releases", GITHUB_URL),
-        };
-        *slot.lock().unwrap() = Some((tag.trim_start_matches('v').to_string(), page));
-    }
+    let releases = mac_releases(&body, VERSION);
+    let Some(new) = releases.first() else { return };
+    let link = match &repo {
+        Some(r) => format!("https://github.com/{}/releases/tag/{}", r, new.tag),
+        None => format!("{}/releases", GITHUB_URL),
+    };
+    *slot.lock().unwrap() = Some(Update { link, releases });
 }
 
 const XATTR_CMD: &str = "xattr -dr com.apple.quarantine /Applications/rusty-mstsc.app";

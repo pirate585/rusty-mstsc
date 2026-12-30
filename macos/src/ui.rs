@@ -532,6 +532,80 @@ fn gateway_fields(ui: &mut Ui, id: &str, g: &mut Gateway, creds: &[Cred]) {
     tick(ui, &mut g.bypass, "Bypass the gateway for local addresses");
 }
 
+// ---------- release notes ----------
+// one line of Markdown as text: **bold**, `code` and [links](url) (shown as their text)
+fn inline(s: &str, size: f32, col: Color32) -> egui::text::LayoutJob {
+    let c = pal();
+    let mut job = egui::text::LayoutJob::default();
+    let (mut bold, mut code, mut rest) = (false, false, s);
+    let mut add = |t: &str, bold: bool, code: bool| if !t.is_empty() {
+        let mut f = egui::TextFormat::simple(if code { mono(size - 0.5) } else if bold { semi(size) } else { reg(size) }, if bold || code { c.text } else { col });
+        if code { f.background = c.count; }
+        job.append(t, 0.0, f);
+    };
+    while !rest.is_empty() {
+        let i = rest.find(|ch| ch == '*' || ch == '`' || ch == '[').unwrap_or(rest.len());
+        add(&rest[..i], bold, code);
+        rest = &rest[i..];
+        if rest.starts_with('`') { code = !code; rest = &rest[1..]; }
+        else if !code && rest.starts_with("**") { bold = !bold; rest = &rest[2..]; }
+        else if let (false, true, Some((t, r))) = (code, rest.starts_with('['), rest[..].strip_prefix('[').and_then(|r| r.split_once("]("))) {
+            if let Some((_, after)) = r.split_once(')') { add(t, bold, false); rest = after; } else { add("[", bold, code); rest = &rest[1..]; }
+        } else if let Some(ch) = rest.chars().next() { add(&rest[..ch.len_utf8()], bold, code); rest = &rest[ch.len_utf8()..]; }
+    }
+    job
+}
+fn release_notes(ui: &mut Ui, md: &str) {
+    let c = pal();
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let (mut any, mut comment) = (false, false);
+    for l in md.lines() {
+        let t = l.trim();
+        // not shown: HTML (images, comments, folding), images, code fences and rules
+        if comment || t.starts_with("<!--") { comment = !t.contains("-->"); continue; }
+        if t.is_empty() || t.starts_with('<') || t.starts_with("![") || t.starts_with("```") || t.chars().all(|c| c == '-') { continue; }
+        any = true;
+        if t.starts_with('#') {
+            ui.add_space(3.0);
+            ui.label(inline(&format!("**{}**", t.trim_start_matches('#').trim().replace("**", "")), 12.5, c.text));
+        } else if let Some(x) = t.strip_prefix("- ").or(t.strip_prefix("* ")) {
+            let deep = if l.starts_with("  ") || l.starts_with('\t') { 14.0 } else { 0.0 };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(4.0 + deep);
+                let (r, _) = ui.allocate_exact_size(vec2(13.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(pos2(r.left() + 2.5, r.top() + 8.0), 2.0, c.red);
+                ui.add(egui::Label::new(inline(x, 12.5, c.muted)).wrap());
+            });
+        } else { ui.add(egui::Label::new(inline(t, 12.5, c.muted)).wrap()); }
+    }
+    if !any { ui.label(RichText::new("No release notes for this version.").size(12.5).color(c.subtle)); }
+}
+fn release_list(ui: &mut Ui, v: &[Release], max_h: f32) {
+    let c = pal();
+    egui::Frame::new().fill(c.bg).stroke(Stroke::new(1.0_f32, c.edge)).corner_radius(10).show(ui, |ui| {
+        ui.visuals_mut().clip_rect_margin = 0.0; // cut the text at the border, not just past it
+        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                for (i, r) in v.iter().enumerate() {
+                    if i > 0 { ui.add_space(8.0); line(ui); ui.add_space(4.0); }
+                    row(ui, 24.0, |ui| {
+                        ui.label(RichText::new(&r.ver).font(semi(14.0)));
+                        if i == 0 && v.len() > 1 {
+                            let (b, _) = ui.allocate_exact_size(vec2(wide(ui, "Latest", semi(10.5)) + 16.0, 19.0), Sense::hover());
+                            ui.painter().rect(b, 9.5, c.tint, Stroke::new(1.0_f32, c.tint_edge), StrokeKind::Inside);
+                            ui.painter().text(b.center(), Align2::CENTER_CENTER, "Latest", semi(10.5), c.red_text);
+                        }
+                        ui.with_layout(rtl(), |ui| ui.label(RichText::new(&r.date).size(11.5).color(c.subtle)));
+                    });
+                    release_notes(ui, &r.notes);
+                }
+            });
+        });
+    });
+}
+
 // ---------- screens ----------
 #[derive(Clone, Copy, PartialEq)]
 enum Top { None, Host, Cred, Gw, Confirm, Prompt, Sessions, Update, Problem } // the dialog in front gets Enter and Escape
@@ -1336,12 +1410,16 @@ impl App {
     }
 
     fn update_dialog(&mut self, ctx: &egui::Context, esc: bool) {
-        if let Some((ver, link)) = self.upd_prompt.clone() {
+        if let Some(Update { link, releases }) = self.upd_prompt.clone() {
+            let ver = releases[0].ver.clone();
             let (mut go, mut later) = (false, esc && !self.upd_busy);
-            modal(ctx, "update", 400.0, |ui| {
+            let max_h = (ctx.screen_rect().height() - if self.upd_manual { 320.0 } else { 260.0 }).clamp(120.0, 340.0);
+            modal(ctx, "update", 520.0, |ui| {
                 ui.label(RichText::new(format!("rusty-mstsc {} is available", ver)).font(semi(15.0)));
-                ui.label(RichText::new(format!("You have {}.", VERSION)).color(pal().muted));
-                if self.upd_busy { row(ui, 24.0, |ui| { ui.add(egui::Spinner::new().color(pal().red)); ui.label("Downloading and installing..."); }); return; }
+                let have = if releases.len() > 1 { format!("You have {}. These are the changes in the {} versions since then.", VERSION, releases.len()) } else { format!("You have {}.", VERSION) };
+                ui.label(RichText::new(have).color(pal().muted));
+                release_list(ui, &releases, max_h);
+                if self.upd_busy { row(ui, 32.0, |ui| { ui.add(egui::Spinner::new().color(pal().red)); ui.label("Downloading and installing..."); }); return; }
                 if self.upd_manual { ui.label("Install it from the release page, then run this in Terminal:"); ui.monospace(XATTR_CMD); }
                 buttons(ui, |ui| {
                     if self.upd_manual {
@@ -1349,6 +1427,9 @@ impl App {
                         if btn(ui, Kind::Ghost, ic::COPY, "Copy command").clicked() { ui.ctx().copy_text(XATTR_CMD.into()); }
                     } else if btn(ui, Kind::Primary, ic::DOWNLOAD, "Update and restart").clicked() { go = true; }
                     later |= btn(ui, Kind::Ghost, "", "Later").clicked();
+                    if !self.upd_manual {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| if btn(ui, Kind::Ghost, ic::EXTERNAL_LINK, "View on GitHub").clicked() { open_url(&link); });
+                    }
                 });
             });
             if go && !self.sessions.is_empty() { self.tell("Update", "Close all sessions before updating.", ""); }
