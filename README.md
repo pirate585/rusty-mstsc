@@ -84,7 +84,7 @@ Logs are written to `%APPDATA%\rusty-mstsc\logs`, one file per day, and kept for
 
 ## Updates
 
-On start-up the app checks the configured repository for a newer release. If one is found, it asks before downloading. The release must contain an `.exe` asset and a `.sha256` asset. The download is checked against the SHA-256 value before the app replaces itself and restarts.
+On start-up the app checks the configured repository for a newer release. If one is found, it shows the release notes and asks before downloading. The notes are the text of the GitHub release; if you skipped versions, their notes are shown too (up to 10 versions). Headings, lists and plain text are shown; pictures and tables are not. The release must contain an .exe asset and a .sha256 asset. Releases without them, such as macOS-only ones, are skipped, and so are their notes. If a release also has files for macOS, name the Windows checksum like the program: name.exe.sha256 or name.sha256. Downloads use HTTPS only. The file is checked against the SHA-256 value after the download and again before the app restarts.
 
 **Limitation:** the checksum comes from the same release as the program, so it does not prove who published the build. Code signing is not yet verified.
 

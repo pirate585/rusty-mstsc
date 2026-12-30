@@ -1848,10 +1848,12 @@ unsafe fn dchk(d: HWND, id: isize) -> bool { SendMessageW(dget(d, id), BM_GETCHE
 
 // ================= auto-update (GitHub releases via curl.exe) =================
 // config.txt: update=<owner>/<repo>   (or full URL returning GitHub-release-style JSON)
-// release needs an asset ending .exe; optional asset ending .sha256 (SHA-256 hex) is verified
+// a release for Windows has an asset ending .exe and one ending .sha256 (SHA-256 hex); others (macOS only) are skipped
 use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
-static UPD: Mutex<Option<(String, String, String)>> = Mutex::new(None); // version, exe url, sha url
+static UPD: Mutex<Option<Update>> = Mutex::new(None); // a newer version, until the main window has asked about it
+// `notes`: the release notes from the newest version back to the one after this copy; `page`: where to read them on GitHub
+struct Update { ver: String, exe: String, sha: String, notes: Vec<Release>, page: String }
 
 fn curl_run(args: &[&str]) -> Option<std::process::Output> {
     let o = std::process::Command::new(sys_exe("curl.exe"))
@@ -1864,20 +1866,250 @@ fn curl_text(url: &str) -> Option<String> {
     let o = curl_run(&["-H", "Accept: application/vnd.github+json", url])?;
     Some(String::from_utf8_lossy(&o.stdout).into_owned())
 }
-fn json_strs(body: &str, key: &str) -> Vec<String> {
-    let pat = format!("\"{}\"", key);
-    let mut out = vec![];
-    let mut from = 0;
-    while let Some(i) = body[from..].find(&pat) {
-        let mut j = from + i + pat.len();
-        let b = body.as_bytes();
-        while j < b.len() && (b[j] == b' ' || b[j] == b':' || b[j] == b'\n' || b[j] == b'\r' || b[j] == b'\t') { j += 1; }
-        if j < b.len() && b[j] == b'"' {
-            let st = j + 1;
-            if let Some(e) = body[st..].find('"') { out.push(body[st..st + e].to_string()); j = st + e; }
-        }
-        from = j.max(from + 1);
+// ---- JSON, as much as the answers of GitHub need
+enum Json { Null, Bool(bool), Num, Str(String), List(Vec<Json>), Map(Vec<(String, Json)>) }
+impl Json {
+    fn parse(s: &str) -> Option<Json> {
+        let mut at = 0;
+        Self::value(s.as_bytes(), &mut at, 0)
     }
+    fn get(&self, key: &str) -> &Json {
+        match self { Json::Map(m) => m.iter().find(|x| x.0 == key).map_or(&Json::Null, |x| &x.1), _ => &Json::Null }
+    }
+    fn str(&self) -> &str { if let Json::Str(s) = self { s } else { "" } }
+    fn list(&self) -> &[Json] { if let Json::List(l) = self { l } else { &[] } }
+    fn space(b: &[u8], i: &mut usize) { while b.get(*i).is_some_and(|c| c.is_ascii_whitespace()) { *i += 1; } }
+    fn value(b: &[u8], i: &mut usize, depth: u32) -> Option<Json> {
+        if depth > 40 { return None; }
+        Self::space(b, i);
+        match *b.get(*i)? {
+            b'"' => Self::string(b, i).map(Json::Str),
+            open @ (b'[' | b'{') => {
+                let end = if open == b'[' { b']' } else { b'}' };
+                let (mut l, mut m) = (vec![], vec![]);
+                *i += 1;
+                loop {
+                    Self::space(b, i);
+                    if *b.get(*i)? == end { *i += 1; break; }
+                    if open == b'{' {
+                        let k = Self::string(b, i)?;
+                        Self::space(b, i);
+                        if *b.get(*i)? != b':' { return None; }
+                        *i += 1;
+                        m.push((k, Self::value(b, i, depth + 1)?));
+                    } else { l.push(Self::value(b, i, depth + 1)?); }
+                    Self::space(b, i);
+                    match *b.get(*i)? { b',' => *i += 1, c if c == end => {} _ => return None }
+                }
+                Some(if open == b'[' { Json::List(l) } else { Json::Map(m) })
+            }
+            _ => {
+                // true, false, null or a number
+                let from = *i;
+                while b.get(*i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.')) { *i += 1; }
+                match &b[from..*i] { b"" => None, b"true" => Some(Json::Bool(true)), b"false" => Some(Json::Bool(false)), b"null" => Some(Json::Null), _ => Some(Json::Num) }
+            }
+        }
+    }
+    fn string(b: &[u8], i: &mut usize) -> Option<String> {
+        if *b.get(*i)? != b'"' { return None; }
+        *i += 1;
+        let hex = |at: usize| b.get(at..at + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u16::from_str_radix(h, 16).ok());
+        let mut out: Vec<u8> = vec![];
+        loop {
+            let c = *b.get(*i)?;
+            *i += 1;
+            match c {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = *b.get(*i)?;
+                    *i += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' | b'b' | b'f' => {}
+                        b'u' => {
+                            // characters such as emoji come as two halves
+                            let mut u = vec![hex(*i)?];
+                            *i += 4;
+                            if (0xD800..0xDC00).contains(&u[0]) && b.get(*i..*i + 2) == Some(b"\\u") { u.push(hex(*i + 2)?); *i += 6; }
+                            out.extend(String::from_utf16_lossy(&u).bytes());
+                        }
+                        _ => out.push(e),
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+}
+
+// one GitHub release; `text` is what its author wrote, in Markdown
+struct Release { ver: String, date: String, text: String }
+fn release_of(j: &Json) -> Option<Release> {
+    let ver = j.get("tag_name").str().trim_start_matches('v').to_string();
+    if ver.is_empty() || matches!(j.get("prerelease"), Json::Bool(true)) || matches!(j.get("draft"), Json::Bool(true)) { return None; }
+    Some(Release { ver, date: j.get("published_at").str().chars().take(10).collect(), text: j.get("body").str().to_string() })
+}
+// the https addresses of the files of a release that end with `end`
+fn files_of<'a>(j: &'a Json, end: &str) -> Vec<&'a str> {
+    j.get("assets").list().iter().map(|a| a.get("browser_download_url").str()).filter(|u| u.starts_with("https://") && u.to_lowercase().ends_with(end)).collect()
+}
+// the program for Windows and its checksum; None for a release without them. A release can also have files for macOS
+// with a checksum of their own: name.exe.sha256 or name.sha256 belongs to name.exe, any other only when it is the only one
+fn windows_files(j: &Json) -> Option<(String, String)> {
+    let exe = *files_of(j, ".exe").first()?;
+    let sums = files_of(j, ".sha256");
+    let is = |u: &str, name: &str| u.to_lowercase() == format!("{}.sha256", name.to_lowercase());
+    let sum = sums.iter().find(|u| is(u, exe)).or_else(|| sums.iter().find(|u| is(u, &exe[..exe.len() - 4])))
+        .or(if sums.len() == 1 { sums.first() } else { None })?;
+    Some((exe.to_string(), sum.to_string()))
+}
+// what to offer, from the answer about the latest release. When that one is not for Windows, the releases before it
+// are looked at: the 10 newest, and once more the 30 newest when there is none for Windows among them
+fn find_update(repo: Option<&str>, have: &str, latest: &Json, fetch: impl Fn(&str) -> Option<String>) -> Option<Update> {
+    let make = |j: &Json, (exe, sha): (String, String), ver: String, notes: Vec<Release>| {
+        let mut page = j.get("html_url").str().to_string();
+        if notes.len() > 1 { page = page.split("/tag/").next().unwrap_or("").to_string(); } // the list of all releases
+        if !page.starts_with("https://") { page.clear(); }
+        Update { ver, exe, sha, notes, page }
+    };
+    if let (Some(newest), Some(files)) = (release_of(latest), windows_files(latest)) {
+        if !is_newer(&newest.ver, have) { return None; }
+        let ver = newest.ver.clone();
+        let notes = match repo { Some(r) => with_skipped(r, have, newest, fetch), None => vec![newest] };
+        return Some(make(latest, files, ver, notes));
+    }
+    let repo = repo?;
+    for n in [10, 30] {
+        let Json::List(l) = Json::parse(&fetch(&format!("https://api.github.com/repos/{repo}/releases?per_page={n}"))?)? else { return None };
+        // macOS can have version numbers of its own: only releases with a Windows program count
+        let found = l.iter().filter_map(|j| Some((release_of(j)?, windows_files(j)?, j))).max_by_key(|x| ver_parts(&x.0.ver));
+        let Some((newest, files, j)) = found else { if l.len() < n { return None; } continue };
+        if !is_newer(&newest.ver, have) { return None; }
+        let mut notes: Vec<Release> = l.iter().filter(|j| !files_of(j, ".exe").is_empty()).filter_map(release_of)
+            .filter(|r| is_newer(&r.ver, have) && is_newer(&newest.ver, &r.ver)).collect();
+        notes.sort_by_key(|r| std::cmp::Reverse(ver_parts(&r.ver)));
+        let ver = newest.ver.clone();
+        notes.insert(0, newest);
+        notes.truncate(NOTES_MAX);
+        return Some(make(j, files, ver, notes));
+    }
+    None
+}
+// how many releases there can be from `have` up to `new`. Counted by the last number, when only that one differs
+const NOTES_MAX: usize = 10;
+fn releases_between(have: &str, new: &str) -> usize {
+    let (a, b) = (ver_parts(have), ver_parts(new));
+    if a.len() == b.len() && a.len() > 1 && a[..a.len() - 1] == b[..b.len() - 1] { (b[b.len() - 1].saturating_sub(a[a.len() - 1]) as usize).clamp(1, NOTES_MAX) } else { NOTES_MAX }
+}
+// the notes of the skipped versions too. Only as many releases are asked for as are needed; without an answer the
+// notes of the newest version, which are here already, have to do
+fn with_skipped(repo: &str, have: &str, newest: Release, fetch: impl Fn(&str) -> Option<String>) -> Vec<Release> {
+    let mut n = releases_between(have, &newest.ver);
+    let mut older: Vec<Release> = vec![];
+    while n > 1 {
+        let Some(Json::List(l)) = fetch(&format!("https://api.github.com/repos/{repo}/releases?per_page={n}")).and_then(|b| Json::parse(&b)) else { break };
+        let all = l.iter().filter(|j| !files_of(j, ".exe").is_empty()).filter_map(release_of).collect::<Vec<_>>();
+        let reached = l.len() < n || all.len() == n || all.iter().any(|r| !is_newer(&r.ver, have));
+        older = all.into_iter().filter(|r| is_newer(&r.ver, have) && is_newer(&newest.ver, &r.ver)).collect();
+        // pre-releases or releases for macOS took places in the list: once more, with the longest list
+        if reached || n == NOTES_MAX { break; }
+        n = NOTES_MAX;
+    }
+    older.sort_by_key(|r| std::cmp::Reverse(ver_parts(&r.ver)));
+    older.dedup_by(|a, b| a.ver == b.ver);
+    older.insert(0, newest);
+    older
+}
+
+// ---- release notes: the simple parts of Markdown as lines of text
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Note { Version, Head, Text, Bullet(u8), Space }
+struct NoteLine { kind: Note, text: String, side: String } // side: the date of a version, or the sign in front of a list entry
+
+// links become their text, pictures, tags and signs for bold text disappear
+fn md_inline(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let find = |from: usize, x: char| c[from.min(c.len())..].iter().position(|&y| y == x).map(|k| from + k);
+    // the bracket that belongs to the one at `from`: a link can have a picture in it
+    let close = |from: usize| {
+        let mut depth = 0;
+        c[from..].iter().position(|&x| { depth += match x { '[' => 1, ']' => -1, _ => 0 }; depth == 0 }).map(|k| from + k)
+    };
+    let (mut o, mut i, mut code) = (String::new(), 0, false);
+    while i < c.len() {
+        let next = c.get(i + 1).copied().unwrap_or(' ');
+        match c[i] {
+            '`' => code = !code,
+            x if code => o.push(x),
+            '\\' if next.is_ascii_punctuation() => { o.push(next); i += 1; }
+            '*' => { if next == ' ' && (i == 0 || c[i - 1] == ' ') { o.push('*'); } }
+            '_' if next == '_' => i += 1,
+            '~' if next == '~' => i += 1,
+            '[' | '!' => {
+                let picture = c[i] == '!';
+                let open = if picture { i + 1 } else { i };
+                let end = if c.get(open) == Some(&'[') { close(open).filter(|&e| c.get(e + 1) == Some(&'(')).and_then(|e| find(e, ')').map(|z| (e, z))) } else { None };
+                if let Some((e, z)) = end {
+                    if !picture { o += &md_inline(&c[open + 1..e].iter().collect::<String>()); }
+                    i = z;
+                } else { o.push(c[i]); }
+            }
+            '<' if next.is_ascii_alphabetic() || next == '/' || next == '!' => match find(i, '>') {
+                Some(e) => {
+                    let t: String = c[i + 1..e].iter().collect();
+                    if t.starts_with("http") { o += &t; }
+                    i = e;
+                }
+                None => o.push('<'),
+            },
+            // no control signs, and none that turn the direction of the text around
+            x if x.is_control() || matches!(x, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}') => { if x == '\t' { o.push(' '); } }
+            x => o.push(x),
+        }
+        i += 1;
+    }
+    for (a, b) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&nbsp;", " "), ("&amp;", "&")] { o = o.replace(a, b); }
+    o.trim().to_string()
+}
+fn note_lines(list: &[Release]) -> Vec<NoteLine> {
+    let line = |kind, text: String, side: &str| NoteLine { kind, text, side: side.to_string() };
+    let mut out: Vec<NoteLine> = vec![];
+    if list.iter().all(|r| r.text.trim().is_empty()) { return out; }
+    for r in list {
+        if list.len() > 1 { out.push(line(Note::Version, format!("Version {}", r.ver), &r.date)); }
+        let (start, mut fence, mut hidden) = (out.len(), false, false);
+        for raw in r.text.chars().take(20_000).collect::<String>().lines() {
+            let t = raw.trim();
+            // <!-- a comment --> of the author
+            if t.starts_with("<!--") { hidden = true; }
+            if hidden { if t.contains("-->") { hidden = false; } continue; }
+            if t.starts_with("```") { fence = !fence; continue; }
+            if fence { if !t.is_empty() { out.push(line(Note::Text, t.chars().filter(|c| !c.is_control()).collect(), "")); } continue; }
+            if t.is_empty() { if out.len() > start && out.last().is_some_and(|l| l.kind != Note::Space) { out.push(line(Note::Space, String::new(), "")); } continue; }
+            // rules, tables, and the line GitHub adds by itself
+            if t.starts_with('|') || (t.len() > 2 && t.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))) { continue; }
+            let indent = raw.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>();
+            let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+            let (kind, body, side) = if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') { (Note::Head, t.trim_matches('#'), "") }
+                else if let Some(b) = ["- ", "* ", "+ "].iter().find_map(|x| t.strip_prefix(x)) { (Note::Bullet((indent / 2).min(2) as u8), b, "\u{2022}") }
+                else if (1..4).contains(&digits) && t[digits..].starts_with(". ") { (Note::Bullet((indent / 2).min(2) as u8), &t[digits + 2..], &t[..=digits]) }
+                else { (Note::Text, t.trim_start_matches("> "), "") };
+            let body = md_inline(body);
+            if body.is_empty() || body.starts_with("Full Changelog") { continue; }
+            // a heading that only repeats the version
+            if kind == Note::Head && body.trim_start_matches("Version ").trim_start_matches('v') == r.ver { continue; }
+            // the next line of a list entry
+            if kind == Note::Text && indent > 0 {
+                if let Some(l) = out[start..].last_mut().filter(|l| matches!(l.kind, Note::Bullet(_))) { l.text += " "; l.text += &body; continue; }
+            }
+            out.push(line(kind, body, side));
+        }
+        while out.len() > start && out.last().is_some_and(|l| l.kind == Note::Space) { out.pop(); }
+        if out.len() == start && list.len() > 1 { out.push(line(Note::Text, "No release notes".into(), "")); }
+    }
+    if out.len() > 600 { out.truncate(600); out.push(line(Note::Text, "More on GitHub".into(), "")); }
     out
 }
 fn ver_parts(v: &str) -> Vec<u32> {
@@ -1886,17 +2118,14 @@ fn ver_parts(v: &str) -> Vec<u32> {
 fn is_newer(a: &str, b: &str) -> bool { ver_parts(a) > ver_parts(b) }
 
 fn check_update(hwnd: isize, src: String) {
-    let url = if src.starts_with("http") { src } else { format!("https://api.github.com/repos/{}/releases/latest", src) };
+    let repo = (!src.starts_with("http")).then(|| src.clone());
+    let url = if let Some(r) = &repo { format!("https://api.github.com/repos/{r}/releases/latest") } else { src };
     let Some(body) = curl_text(&url) else { log_line("update check: no answer (offline, blocked, or not an https address)"); return };
-    let Some(tag) = json_strs(&body, "tag_name").into_iter().next() else { return };
-    let ver = tag.trim_start_matches('v').to_string();
-    if !is_newer(&ver, env!("CARGO_PKG_VERSION")) { return; }
-    let urls = json_strs(&body, "browser_download_url");
-    let Some(exe) = urls.iter().find(|u| u.to_lowercase().ends_with(".exe")).cloned() else { return };
-    // checksum mandatory
-    let Some(sha) = urls.iter().find(|u| u.to_lowercase().ends_with(".sha256")).cloned() else { return };
-    if !exe.starts_with("https://") || !sha.starts_with("https://") { return; }
-    *UPD.lock().unwrap() = Some((ver, exe, sha));
+    let Some(j) = Json::parse(&body) else { log_line("update check: the answer cannot be read"); return };
+    if release_of(&j).is_none() { log_line("update check: the answer has no release"); return; }
+    if windows_files(&j).is_none() { log_line("update check: the latest release has no .exe with a .sha256, looking at the ones before it"); }
+    let Some(found) = find_update(repo.as_deref(), env!("CARGO_PKG_VERSION"), &j, curl_text) else { return };
+    *UPD.lock().unwrap() = Some(found);
     unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_UPDATE_AVAIL, WPARAM(0), LPARAM(0)); }
 }
 
@@ -1955,14 +2184,23 @@ unsafe fn apply_update(h: HWND) {
 }
 
 unsafe fn on_update_avail(h: HWND) {
-    let Some((ver, exe, sha)) = UPD.lock().unwrap().take() else { return };
+    let Some(Update { ver, exe, sha, notes, page }) = UPD.lock().unwrap().take() else { return };
     // already installed this version once, but this copy still reports an older one: don't loop
     if ST.with(|s| s.borrow().tried == ver) {
         set_status(h, &format!("v{ver} was installed but this copy still reports v{}. Check the release .exe.", env!("CARGO_PKG_VERSION")));
         return;
     }
-    if ask(h, "\u{E896}", format!("Update to version {ver}?"), &format!("Version {ver} is available. You have {}.", env!("CARGO_PKG_VERSION")),
-        "The app downloads it and then restarts.", "Not now", "Download and install") {
+    let have = env!("CARGO_PKG_VERSION");
+    let lines = note_lines(&notes);
+    let mut says = vec![(Say::Title, format!("Update to version {ver}?")), (Say::Text, format!("Version {ver} is available. You have {have}."))];
+    if !lines.is_empty() {
+        says.push((Say::Notes, if notes.len() > 1 { format!("What's new since {have}") } else { "What's new".into() }));
+        NOTES.with(|n| *n.borrow_mut() = NotesView { lines, page, ..Default::default() });
+    }
+    says.push((Say::Hint, "The app downloads it and then restarts.".into()));
+    let go = choice_dialog(h, "\u{E896}", &says, &["Not now", "Download and install"], 0) == 1;
+    NOTES.with(|n| *n.borrow_mut() = NotesView::default());
+    if go {
         ST.with(|s| s.borrow_mut().tried = ver.clone());
         cfg_save();
         set_status(h, "Downloading update...");
@@ -2300,8 +2538,11 @@ unsafe fn run_box<T>(owner: HWND, d: HWND, focus: isize, get: impl FnOnce(isize)
 
 // ---------- messages and questions ----------
 #[derive(Clone, Copy, PartialEq)]
-enum Say { Title, Text, Hint, Gap }
+enum Say { Title, Text, Hint, Gap, Notes } // Notes: a heading, a link to GitHub, and below them the text in NOTES
 const CHOICE_W: i32 = 460;
+const NOTES_W: i32 = 520; // the box is wider with release notes
+const CHOICE_LINK: isize = 20;
+const CHOICE_NOTES: isize = 21;
 const CHOICE_ICON: isize = 1;
 const CHOICE_TEXT: isize = 100; // + 1000 for a hint (grey)
 const CHOICE_BTN: isize = 10;
@@ -2312,6 +2553,11 @@ unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
         WM_COMMAND => {
             let b = (w.0 & 0xffff) as isize;
             if b == 2 { end_box(d, -1); } // Esc: the same as closing the box
+            if b == CHOICE_LINK {
+                let page = NOTES.with(|n| n.borrow().page.clone());
+                if page.starts_with("https://") { ShellExecuteW(None, w!("open"), &HSTRING::from(page), None, None, SW_SHOWNORMAL); }
+                return LRESULT(0);
+            }
             if (CHOICE_BTN..=CHOICE_MAIN).contains(&b) {
                 // the log opens next to the box, which stays
                 if window_text(dget(d, b)) == OPEN_LOG { open_last_log(); return LRESULT(0); }
@@ -2328,8 +2574,157 @@ unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
             SetDCBrushColor(dc, p.surface);
             LRESULT(GetStockObject(DC_BRUSH).0 as isize)
         }
-        WM_ERASEBKGND => { paint_box(d, HDC(w.0 as *mut c_void)); LRESULT(1) }
+        WM_ERASEBKGND => {
+            let dc = HDC(w.0 as *mut c_void);
+            paint_box(d, dc);
+            // the frame around the release notes
+            let n = dget(d, CHOICE_NOTES);
+            if !n.0.is_null() {
+                let (p, r) = (pal(), rect_in_parent(n));
+                let r = RECT { left: r.left - sc(5), top: r.top - sc(5), right: r.right + sc(5), bottom: r.bottom + sc(5) };
+                round_box(dc, r, Some(p.bg), Some(if GetFocus() == n { p.accent } else { p.border }), sc(12));
+            }
+            LRESULT(1)
+        }
+        // the wheel scrolls the notes, wherever the mouse is
+        WM_MOUSEWHEEL => {
+            let n = dget(d, CHOICE_NOTES);
+            if !n.0.is_null() { SendMessageW(n, m, Some(w), Some(l)); }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(d, m, w, l),
+    }
+}
+
+// ---------- the release notes in the update question: a text that scrolls ----------
+#[derive(Default)]
+struct NotesView { lines: Vec<NoteLine>, tops: Vec<i32>, height: i32, scroll: i32, page: String }
+thread_local! { static NOTES: RefCell<NotesView> = RefCell::new(NotesView::default()); }
+
+// font, distance from the left, space above
+unsafe fn note_style(k: Note) -> (HFONT, i32, i32) {
+    match k {
+        Note::Version => (ui_font(14, 600, "Segoe UI"), 0, sc(22)),
+        Note::Head => (ui_font(13, 600, "Segoe UI"), 0, sc(8)),
+        Note::Text => (ui_font(13, 400, "Segoe UI"), 0, sc(3)),
+        Note::Bullet(n) => (ui_font(13, 400, "Segoe UI"), sc(18 + 16 * n as i32), sc(3)),
+        Note::Space => (ui_font(13, 400, "Segoe UI"), 0, sc(5)),
+    }
+}
+const NOTE_WRAP: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_NOPREFIX.0 | DT_EDITCONTROL.0);
+const NOTE_PAD: i32 = 9;
+// where each line goes when the text is `w` wide; returns the height of everything
+unsafe fn measure_notes(dc: HDC, w: i32) -> i32 {
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        let mut y = sc(NOTE_PAD);
+        let mut tops = vec![];
+        for (i, l) in n.lines.iter().enumerate() {
+            let (f, x, above) = note_style(l.kind);
+            if i > 0 { y += above; }
+            tops.push(y);
+            if l.kind == Note::Space { continue; }
+            let old = SelectObject(dc, HGDIOBJ(f.0));
+            let mut r = RECT { right: (w - 2 * sc(NOTE_PAD) - x).max(sc(40)), ..Default::default() };
+            let mut t: Vec<u16> = l.text.encode_utf16().collect();
+            DrawTextW(dc, &mut t, &mut r, NOTE_WRAP | DT_CALCRECT);
+            SelectObject(dc, old);
+            y += r.bottom;
+        }
+        n.tops = tops;
+        n.height = y + sc(NOTE_PAD);
+        n.height
+    })
+}
+unsafe fn scroll_notes(h: HWND, to: i32) {
+    let mut r = RECT::default();
+    let _ = GetClientRect(h, &mut r);
+    let (all, s) = NOTES.with(|n| { let mut n = n.borrow_mut(); n.scroll = to.clamp(0, (n.height - r.bottom).max(0)); (n.height, n.scroll) });
+    let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMax: (all - 1).max(0), nPage: r.bottom.max(0) as u32, nPos: s, ..Default::default() };
+    SetScrollInfo(h, SB_VERT, &si, true);
+    let _ = InvalidateRect(Some(h), None, false);
+}
+unsafe extern "system" fn notes_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let page = || { let mut r = RECT::default(); let _ = GetClientRect(h, &mut r); r.bottom - sc(30) };
+    let at = || NOTES.with(|n| n.borrow().scroll);
+    match m {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            let mem = CreateCompatibleDC(Some(dc));
+            let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+            let ob = SelectObject(mem, HGDIOBJ(bmp.0));
+            let of = SelectObject(mem, GetStockObject(DEFAULT_GUI_FONT));
+            let p = pal();
+            fill_col(mem, rc, p.bg);
+            SetBkMode(mem, TRANSPARENT);
+            NOTES.with(|n| {
+                let n = n.borrow();
+                let pad = sc(NOTE_PAD);
+                for (i, (l, top)) in n.lines.iter().zip(&n.tops).enumerate() {
+                    let y = top - n.scroll;
+                    if y > rc.bottom { break; }
+                    let below = n.tops.get(i + 1).copied().unwrap_or(n.height) - n.scroll;
+                    if below < 0 || l.kind == Note::Space { continue; }
+                    let (f, x, above) = note_style(l.kind);
+                    SelectObject(mem, HGDIOBJ(f.0));
+                    if l.kind == Note::Version {
+                        // a line between two versions, the date on the right
+                        if i > 0 { fill_col(mem, RECT { left: pad, top: y - above / 2, right: rc.right - pad, bottom: y - above / 2 + 1 }, p.border); }
+                        let base = text_sz(mem, &l.text).cy;
+                        SelectObject(mem, HGDIOBJ(ui_font(12, 400, "Segoe UI").0));
+                        let z = text_sz(mem, &l.side);
+                        draw_text(mem, rc.right - pad - z.cx, y + (base - z.cy) / 2 + 1, &l.side, p.muted);
+                        SelectObject(mem, HGDIOBJ(f.0));
+                    }
+                    if let Note::Bullet(_) = l.kind { draw_text(mem, pad + x - text_sz(mem, &l.side).cx - sc(6), y, &l.side, p.muted); }
+                    SetTextColor(mem, match l.kind { Note::Version => p.nav_active_text, Note::Head => p.text, _ => p.muted });
+                    let mut r = RECT { left: pad + x, top: y, right: rc.right - pad, bottom: below.max(y) + sc(20) };
+                    let mut t: Vec<u16> = l.text.encode_utf16().collect();
+                    DrawTextW(mem, &mut t, &mut r, NOTE_WRAP);
+                }
+            });
+            let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, of);
+            SelectObject(mem, ob);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEWHEEL => { scroll_notes(h, at() - ((w.0 >> 16) & 0xffff) as i16 as i32 * sc(60) / 120); LRESULT(0) }
+        WM_VSCROLL => {
+            let to = match (w.0 & 0xffff) as i32 {
+                0 => at() - sc(20),
+                1 => at() + sc(20),
+                2 => at() - page(),
+                3 => at() + page(),
+                4 | 5 => {
+                    let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
+                    let _ = GetScrollInfo(h, SB_VERT, &mut si);
+                    si.nTrackPos
+                }
+                6 => 0,
+                7 => i32::MAX,
+                _ => return LRESULT(0),
+            };
+            scroll_notes(h, to);
+            LRESULT(0)
+        }
+        WM_GETDLGCODE => LRESULT(DLGC_WANTARROWS as isize),
+        WM_KEYDOWN => {
+            // up, down, page up, page down, home, end
+            let to = match w.0 { 0x26 => at() - sc(20), 0x28 => at() + sc(20), 0x21 => at() - page(), 0x22 => at() + page(), 0x24 => 0, 0x23 => i32::MAX, _ => return LRESULT(0) };
+            scroll_notes(h, to);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => { let _ = SetFocus(Some(h)); LRESULT(0) }
+        // the frame around it shows the focus
+        WM_SETFOCUS | WM_KILLFOCUS => { if let Ok(d) = GetParent(h) { let _ = InvalidateRect(Some(d), None, true); } LRESULT(0) }
+        _ => DefWindowProcW(h, m, w, l),
     }
 }
 
@@ -2337,11 +2732,13 @@ unsafe extern "system" fn choice_proc(d: HWND, m: u32, w: WPARAM, l: LPARAM) -> 
 // The last button is the red one and has the focus
 unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons: &[&str], closed: usize) -> usize {
     let hi = GetModuleHandleW(None).unwrap();
+    let notes = says.iter().any(|s| s.0 == Say::Notes);
+    let width = sc(if notes { NOTES_W } else { CHOICE_W });
     RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(choice_proc), hInstance: hi.into(), lpszClassName: w!("RmChoice"),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() }); // 2nd call fails harmlessly
     let title = says.first().map(|s| s.1.clone()).unwrap_or_default();
     let d = CreateWindowExW(WS_EX_CONTROLPARENT, w!("RmChoice"), &HSTRING::from(title), WS_POPUP | WS_CLIPCHILDREN,
-        0, 0, sc(CHOICE_W), 10, Some(owner), None, Some(hi.into()), None).unwrap();
+        0, 0, width, 10, Some(owner), None, Some(hi.into()), None).unwrap();
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi);
     let room = mi.rcWork.bottom - mi.rcWork.top - sc(90); // for the text; the buttons always stay on the screen
@@ -2351,11 +2748,39 @@ unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons
     let mut y = pad;
     for (i, (kind, t)) in says.iter().enumerate() {
         if *kind == Say::Gap { y += sc(12); continue; }
+        if *kind == Say::Notes {
+            y += sc(10);
+            let c = mk(d, "STATIC", t, 0x80, 0, 0, 10, 10, CHOICE_TEXT + i as isize);
+            font(c, ui_font(13, 600, "Segoe UI"));
+            let _ = MoveWindow(c, pad, y, width / 2, sc(20), false);
+            y += sc(24);
+            let inner = width - 2 * pad - 2 * sc(5);
+            // as high as the text, up to a limit; about 110 are for the hint and the buttons below
+            let all = measure_notes(dc, inner);
+            let most = sc(300).min(room - y - sc(30)).max(sc(60));
+            let hh = all.min(most);
+            if all > hh { measure_notes(dc, inner - GetSystemMetrics(SM_CXVSCROLL)); }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(notes_proc), hInstance: hi.into(), lpszClassName: w!("RmNotes"),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() }); // 2nd call fails harmlessly
+            let c = mk(d, "RmNotes", "Release notes", WS_TABSTOP.0 | if all > hh { WS_VSCROLL.0 } else { 0 }, 0, 0, 10, 10, CHOICE_NOTES);
+            theme_scroll(c);
+            let _ = MoveWindow(c, pad + sc(5), y + sc(5), inner, hh, false);
+            scroll_notes(c, 0);
+            if NOTES.with(|n| !n.borrow().page.is_empty()) {
+                let old = SelectObject(dc, HGDIOBJ(ui_font(13, 400, "Segoe UI").0));
+                let lw = text_sz(dc, "View on GitHub").cx + sc(32);
+                SelectObject(dc, old);
+                let c = mk(d, "BUTTON", "View on GitHub", WS_TABSTOP.0, 0, 0, 10, 10, CHOICE_LINK);
+                let _ = MoveWindow(c, width - pad - lw + sc(6), y - sc(29), lw, sc(26), false);
+            }
+            y += hh + 2 * sc(5) + sc(10);
+            continue;
+        }
         let f = match kind { Say::Title => ui_font(16, 600, "Segoe UI"), Say::Text => ui_font(14, 400, "Segoe UI"), _ => ui_font(13, 400, "Segoe UI") };
         let x = if i == 0 { pad + sc(28) } else { pad };
         // the height the text really needs, wrapped lines included
         let old = SelectObject(dc, HGDIOBJ(f.0));
-        let mut tr = RECT { right: sc(CHOICE_W) - pad - x, ..Default::default() };
+        let mut tr = RECT { right: width - pad - x, ..Default::default() };
         let mut tw: Vec<u16> = t.encode_utf16().collect();
         DrawTextW(dc, &mut tw, &mut tr, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
         SelectObject(dc, old);
@@ -2363,7 +2788,7 @@ unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons
         // 0x80: "&" is shown as it is; 0x2000: a long name without spaces wraps, as in the measurement above
         let c = mk(d, "STATIC", t, 0x2080, 0, 0, 10, 10, CHOICE_TEXT + i as isize + if *kind == Say::Hint { 1000 } else { 0 });
         font(c, f);
-        let _ = MoveWindow(c, x, y, sc(CHOICE_W) - pad - x, tr.bottom, false);
+        let _ = MoveWindow(c, x, y, width - pad - x, tr.bottom, false);
         if i == 0 {
             let c = mk(d, "STATIC", icon, 0x80, 0, 0, 10, 10, CHOICE_ICON);
             font(c, ui_font(18, 400, "Segoe MDL2 Assets"));
@@ -2377,7 +2802,7 @@ unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons
     let bw: Vec<i32> = buttons.iter().map(|b| text_sz(dc, b).cx + sc(if *b == OPEN_LOG { 48 } else { 28 })).collect();
     SelectObject(dc, old);
     ReleaseDC(Some(d), dc);
-    let mut x = sc(CHOICE_W) - pad - bw.iter().sum::<i32>() - sc(8) * (buttons.len() as i32 - 1);
+    let mut x = width - pad - bw.iter().sum::<i32>() - sc(8) * (buttons.len() as i32 - 1);
     let last = buttons.len() - 1;
     for (i, b) in buttons.iter().enumerate() {
         let id = if i == last { CHOICE_MAIN } else { CHOICE_BTN + i as isize };
@@ -2386,7 +2811,7 @@ unsafe fn choice_dialog(owner: HWND, icon: &str, says: &[(Say, String)], buttons
         x += bw[i] + sc(8);
     }
     skin_children(d);
-    size_box(d, sc(CHOICE_W), y + sc(32) + sc(20));
+    size_box(d, width, y + sc(32) + sc(20));
     match run_box(owner, d, CHOICE_MAIN, |b| b).unwrap_or(-1) { -1 => closed, CHOICE_MAIN => last, b => (b - CHOICE_BTN) as usize }
 }
 // a yes or no question: a title, what will happen, and the red button that does it
@@ -4093,7 +4518,8 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
             let choice = is_box(GetParent(h).unwrap_or_default());
             let red = if choice { id == CHOICE_MAIN || id == 1 } else { matches!(id, ID_CONNECT | ID_SAVEBTN) } || tab && FORM_TAB.with(|t| t.get()) as isize == id - ID_TAB0;
             let tint = (ID_DEPTH0..ID_DEPTH0 + 4).contains(&id) && csel(ST.with(|s| s.borrow().main), ID_COLOR) as isize == id - ID_DEPTH0;
-            let (fill, line, ink) = if red { let c = if down { p.accent_hover } else { p.accent }; (c, c, white) }
+            let link = choice && id == CHOICE_LINK;
+            let (fill, line, ink) = if link { (p.surface, p.surface, p.nav_active_text) } else if red { let c = if down { p.accent_hover } else { p.accent }; (c, c, white) }
                 else if tint { (p.sel_bg, p.accent, p.nav_active_text) }
                 else if tab && !drawer { (p.surface, p.surface, p.muted) }
                 else { (if down { p.pill } else { p.surface }, p.border, ink) };
@@ -4102,6 +4528,7 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
             let icon = match id {
                 ID_CONNECT | ID_SAVEGO => "\u{E768}",
                 ID_LOGDIR => "\u{E8A5}",
+                _ if link => "\u{E8A7}",
                 _ if choice && window_text(h) == OPEN_LOG => "\u{E8A5}",
                 _ if tab && !drawer => TAB_ICONS[(id - ID_TAB0) as usize],
                 _ => "",
@@ -4109,7 +4536,7 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
             let mut s = window_text(h);
             if tab && drawer && s.starts_with("Local ") { s = s[6..].to_string(); }
             let small = tab || (ID_DEPTH0..ID_DEPTH0 + 4).contains(&id);
-            SelectObject(dc, HGDIOBJ(if id == ID_CLOSEX { ui_font(12, 400, "Segoe MDL2 Assets") } else { ui_font(if small { 12 } else { 13 }, 600, "Segoe UI") }.0));
+            SelectObject(dc, HGDIOBJ(if id == ID_CLOSEX { ui_font(12, 400, "Segoe MDL2 Assets") } else { ui_font(if small { 12 } else { 13 }, if link { 400 } else { 600 }, "Segoe UI") }.0));
             let sz = text_sz(dc, &s);
             let iw = if icon.is_empty() { 0 } else { sc(20) };
             let x = (rc.right - sz.cx - iw) / 2;
@@ -4154,9 +4581,10 @@ unsafe fn paint_skin(h: HWND, dc: HDC, rc: RECT, kind: usize) {
 }
 
 // the scroll bars follow the theme (Windows 10 1809+ and 11; older versions keep the light ones)
-unsafe fn theme_scrollbars(h: HWND) {
+unsafe fn theme_scrollbars(h: HWND) { for c in [host_win(), ctl(h, ID_LIST)] { theme_scroll(c); } }
+unsafe fn theme_scroll(c: HWND) {
     let name = if DARK.with(|d| d.get()) { w!("DarkMode_Explorer") } else { w!("Explorer") };
-    for c in [host_win(), ctl(h, ID_LIST)] { let _ = SetWindowTheme(c, name, PCWSTR::null()); }
+    let _ = SetWindowTheme(c, name, PCWSTR::null());
 }
 // the title bar follows the theme (Windows 10 1809+ and 11)
 unsafe fn set_dark_titlebar(h: HWND) {
